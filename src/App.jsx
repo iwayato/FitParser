@@ -23,7 +23,7 @@ import { Toaster, toaster } from "./components/ui/toaster"
 import { MenuRoot, MenuTrigger, MenuContent, MenuItem, MenuSeparator } from "./components/ui/menu"
 import { useEffect, useState, useRef } from "react";
 import { HiUpload } from "react-icons/hi";
-import { LuEllipsis, LuMenu, LuChartLine, LuCalendar, LuBrain, LuUpload, LuDownload, LuRefreshCw } from "react-icons/lu";
+import { LuEllipsis, LuMenu, LuChartLine, LuCalendar, LuBrain, LuUpload, LuDownload, LuRefreshCw, LuSparkles } from "react-icons/lu";
 import { parseFitFile } from "./utils/fitParser";
 import { secondsToHHMM, formatDate, formatDateShort } from "./utils/otherParsers";
 import { MdDriveFileRenameOutline, MdDelete } from "react-icons/md"
@@ -36,6 +36,7 @@ import TimeBasedAnalysisDialog from "./components/TimeBasedAnalysisDialog";
 import CalendarDialog from "./components/CalendarDialog";
 import AICoachDialog from "./components/AICoachDialog";
 import SyncDialog from "./components/SyncDialog";
+import WrappedDialog from "./components/WrappedDialog";
 
 const SortIcon = ({ direction }) => {
     if (direction === 'asc') {
@@ -68,6 +69,7 @@ const App = () => {
     const [calendarOpen, setCalendarOpen] = useState(false)
     const [aiCoachOpen, setAICoachOpen] = useState(false)
     const [syncOpen, setSyncOpen] = useState(false)
+    const [wrappedOpen, setWrappedOpen] = useState(false)
 
     // File input refs
     const fitUploadRef = useRef(null)
@@ -370,6 +372,9 @@ const App = () => {
                         <MenuItem value="calendar" disabled={routes.length === 0} onClick={() => setCalendarOpen(true)}>
                             <LuCalendar /> Calendar
                         </MenuItem>
+                        <MenuItem value="wrapped" disabled={routes.length === 0} onClick={() => setWrappedOpen(true)}>
+                            <LuSparkles /> Wrapped
+                        </MenuItem>
                         <MenuSeparator />
                         <MenuItem value="upload" onClick={() => fitUploadRef.current?.click()}>
                             <LuUpload /> Upload route
@@ -396,6 +401,9 @@ const App = () => {
                     </Button>
                     <Button disabled={routes.length === 0} variant="outline" size="sm" onClick={() => setAICoachOpen(true)}>
                         <LuBrain /> AI Coach
+                    </Button>
+                    <Button disabled={routes.length === 0} variant="outline" size="sm" onClick={() => setWrappedOpen(true)}>
+                        <LuSparkles /> Wrapped
                     </Button>
                     <Button loading={fileUploadLoader} variant="outline" size="sm" onClick={() => fitUploadRef.current?.click()}>
                         <LuUpload /> Upload route
@@ -428,6 +436,11 @@ const App = () => {
             <AICoachDialog
                 open={aiCoachOpen}
                 onOpenChange={({ open }) => setAICoachOpen(open)}
+            />
+            <WrappedDialog
+                routes={routes}
+                open={wrappedOpen}
+                onOpenChange={({ open }) => setWrappedOpen(open)}
             />
             <SyncDialog
                 open={syncOpen}
