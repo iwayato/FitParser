@@ -4,6 +4,7 @@ import {
     TileLayer,
     Polyline,
     Circle,
+    CircleMarker,
     useMap,
 } from 'react-leaflet'
 import "leaflet/dist/leaflet.css";
@@ -16,7 +17,7 @@ const InvalidateSize = () => {
     return null;
 };
 
-const Map = ({ points, height = '100%' }) => {
+const Map = ({ points, height = '100%', highlight = null }) => {
     return (
         <MapContainer
             center={[
@@ -41,6 +42,13 @@ const Map = ({ points, height = '100%' }) => {
                 center={points[points.length - 1]}
                 pathOptions={{color: 'red', fillOpacity: 1, weight: 20}}
             />
+            {highlight && (
+                <CircleMarker
+                    center={highlight}
+                    radius={8}
+                    pathOptions={{ color: 'white', weight: 3, fillColor: '#f97316', fillOpacity: 1 }}
+                />
+            )}
         </MapContainer>
     )
 }

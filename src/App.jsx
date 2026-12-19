@@ -31,7 +31,7 @@ import { CiExport, CiImport } from "react-icons/ci";
 import { IoSearch, IoShareSocialOutline } from "react-icons/io5";
 import { shareRouteImage } from "./utils/routeImageGenerator";
 import routeStorage from "./utils/routeStorage";
-import Map from "./components/Map";
+import RouteDetail from "./components/RouteDetail";
 import TimeBasedAnalysisDialog from "./components/TimeBasedAnalysisDialog";
 import CalendarDialog from "./components/CalendarDialog";
 import AICoachDialog from "./components/AICoachDialog";
@@ -265,8 +265,8 @@ const App = () => {
             (routeNameFilter.trim() === '' || route.routeName.toLowerCase().includes(routeNameFilter.toLocaleLowerCase()))
         )
     }).sort((a, b) => {
-        let aVal = a.summary[sortConfig.key];
-        let bVal = b.summary[sortConfig.key];
+        let aVal = a.summary[sortConfig.key] ?? -1;
+        let bVal = b.summary[sortConfig.key] ?? -1;
 
         // Normalize Date objects (or date strings) to numeric timestamps for reliable comparison
         if (sortConfig.key === 'startTime') {
@@ -469,8 +469,8 @@ const App = () => {
                                                         {route.routeName}: {formatDate(new Date(route.summary.startTime.toString()))}
                                                     </Dialog.Title>
                                                 </Dialog.Header>
-                                                <Dialog.Body p={0} flex="1" minH="0" overflow="hidden">
-                                                    <Map points={route.points.map(point => [point.lat, point.lng])} />
+                                                <Dialog.Body p={0} flex="1" minH="0" overflow="auto">
+                                                    <RouteDetail route={route} />
                                                 </Dialog.Body>
                                                 <Dialog.CloseTrigger asChild>
                                                     <CloseButton size="lg" />
@@ -487,6 +487,8 @@ const App = () => {
                                     <Text fontSize="sm"><Text as="span" fontWeight="bold">{secondsToHHMM(route.summary.totalMovingTime)}</Text> h</Text>
                                     {route.summary.avgSpeed > 0 && <Text fontSize="sm"><Text as="span" fontWeight="bold">{Math.round(route.summary.avgSpeed * 10) / 10}</Text> km/h</Text>}
                                     {route.summary.totalCalories > 0 && <Text fontSize="sm"><Text as="span" fontWeight="bold">{Math.round(route.summary.totalCalories)}</Text> kcal</Text>}
+                                    {route.summary.totalAscent > 0 && <Text fontSize="sm"><Text as="span" fontWeight="bold">{Math.round(route.summary.totalAscent)}</Text> m ↑</Text>}
+                                    {route.summary.avgHeartRate > 0 && <Text fontSize="sm"><Text as="span" fontWeight="bold">{route.summary.avgHeartRate}</Text> bpm</Text>}
                                 </HStack>
                             </VStack>
                             <MenuRoot>
@@ -559,6 +561,26 @@ const App = () => {
                                 <SortIcon direction={sortConfig.key === 'totalCalories' ? sortConfig.direction : null} />
                             </Table.ColumnHeader>
                             <Table.ColumnHeader
+                                display={{ base: 'none', md: 'table-cell' }}
+                                cursor="pointer"
+                                userSelect='none'
+                                _hover={{ bg: 'gray.800' }}
+                                onClick={() => handleSort('totalAscent')}
+                            >
+                                Ascent [m]
+                                <SortIcon direction={sortConfig.key === 'totalAscent' ? sortConfig.direction : null} />
+                            </Table.ColumnHeader>
+                            <Table.ColumnHeader
+                                display={{ base: 'none', md: 'table-cell' }}
+                                cursor="pointer"
+                                userSelect='none'
+                                _hover={{ bg: 'gray.800' }}
+                                onClick={() => handleSort('avgHeartRate')}
+                            >
+                                Avg HR [bpm]
+                                <SortIcon direction={sortConfig.key === 'avgHeartRate' ? sortConfig.direction : null} />
+                            </Table.ColumnHeader>
+                            <Table.ColumnHeader
                                 cursor="pointer"
                                 userSelect='none'
                                 _hover={{ bg: 'gray.800' }}
@@ -604,14 +626,14 @@ const App = () => {
                                             <Dialog.Backdrop />
                                             <Portal>
                                                 <Dialog.Positioner>
-                                                    <Dialog.Content>
+                                                    <Dialog.Content display="flex" flexDirection="column">
                                                         <Dialog.Header>
                                                             <Dialog.Title>
                                                                 {route.routeName}: {formatDate(new Date(route.summary.startTime.toString()))}
                                                             </Dialog.Title>
                                                         </Dialog.Header>
-                                                        <Dialog.Body>
-                                                            <Map points={route.points.map(point => [point.lat, point.lng])} />
+                                                        <Dialog.Body flex="1" minH="0">
+                                                            <RouteDetail route={route} />
                                                         </Dialog.Body>
                                                         <Dialog.CloseTrigger asChild>
                                                             <CloseButton size="lg" />
@@ -625,6 +647,8 @@ const App = () => {
                                     <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{Math.round(route.summary.avgSpeed * 100) / 100}</Table.Cell>
                                     <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{Math.round(route.summary.maxSpeed * 100) / 100}</Table.Cell>
                                     <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{Math.round(route.summary.totalCalories * 100) / 100}</Table.Cell>
+                                    <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{route.summary.totalAscent > 0 ? Math.round(route.summary.totalAscent) : '–'}</Table.Cell>
+                                    <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{route.summary.avgHeartRate > 0 ? route.summary.avgHeartRate : '–'}</Table.Cell>
                                     <Table.Cell>{Math.round(route.summary.totalDistance * 100) / 100}</Table.Cell>
                                     <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{secondsToHHMM(route.summary.totalMovingTime)}</Table.Cell>
                                     <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{secondsToHHMM(route.summary.totalTime)}</Table.Cell>

@@ -28,8 +28,7 @@ export async function parseFitFile(file) {
                     if (error) {
                         reject(error);
                     } else {
-                        const structured = structureFitData(data);
-                        resolve(structured);
+                        resolve(structureFitData(data));
                     }
                 });
             } catch (error) {
@@ -42,41 +41,49 @@ export async function parseFitFile(file) {
     });
 }
 
+// fit-file-parser converts every length field with `lengthUnit`, so altitude and
+// ascent/descent come back in km. The app works with them in meters.
+const KM_TO_M = 1000;
+
+const pick = (...values) => values.find(v => v !== undefined && v !== null);
+const toMeters = (km) => (km === undefined || km === null ? undefined : Math.round(km * KM_TO_M * 10) / 10);
+
 /**
- * Structure the raw FIT data into a more usable format
+ * Structure the raw FIT data into a more usable format.
+ * Handles basic devices (speed/altitude) as well as Garmin and other newer
+ * devices, which report enhanced_speed/enhanced_altitude instead.
  * @param {Object} data - Raw data from fit-file-parser
  * @returns {Object} Structured activity data
  */
-function structureFitData(data) {
+export function structureFitData(data) {
     const records = data.records || [];
     const session = data.sessions?.[0] || {};
     const activity = data.activity || {};
 
-    // Extract GPS coordinates and metrics
     const points = records
         .filter(r => r.position_lat && r.position_long)
         .map(r => ({
             lat: r.position_lat,
             lng: r.position_long,
             timestamp: r.timestamp,
-            altitude: r.altitude,
+            altitude: toMeters(pick(r.enhanced_altitude, r.altitude)),
             heartRate: r.heart_rate,
             cadence: r.cadence,
-            speed: r.speed,
+            speed: pick(r.enhanced_speed, r.speed),
             power: r.power,
             temperature: r.temperature,
             distance: r.distance
         }));
 
-    // Calculate summary statistics
     const summary = {
         sport: session.sport || activity.sport || 'unknown',
+        subSport: session.sub_sport,
         startTime: session.start_time || activity.timestamp,
         totalDistance: session.total_distance || 0,
         totalTime: session.total_elapsed_time || 0,
         totalMovingTime: session.total_timer_time || 0,
-        avgSpeed: session.avg_speed || 0,
-        maxSpeed: session.max_speed || 0,
+        avgSpeed: pick(session.enhanced_avg_speed, session.avg_speed) || 0,
+        maxSpeed: pick(session.enhanced_max_speed, session.max_speed) || 0,
         avgHeartRate: session.avg_heart_rate,
         maxHeartRate: session.max_heart_rate,
         avgCadence: session.avg_cadence,
@@ -84,95 +91,60 @@ function structureFitData(data) {
         avgPower: session.avg_power,
         maxPower: session.max_power,
         totalCalories: session.total_calories,
-        totalAscent: session.total_ascent,
-        totalDescent: session.total_descent
+        totalAscent: toMeters(session.total_ascent),
+        totalDescent: toMeters(session.total_descent),
+        avgTemperature: session.avg_temperature,
+        maxTemperature: session.max_temperature,
+        aerobicTrainingEffect: session.total_training_effect,
+        anaerobicTrainingEffect: session.total_anaerobic_effect,
+        // Rider weight from the device's user profile (kg), used to estimate power
+        riderWeight: data.user_profile?.weight
     };
 
-    // Extract lap data if available
     const laps = (data.laps || []).map(lap => ({
         startTime: lap.start_time,
         totalDistance: lap.total_distance,
         totalTime: lap.total_elapsed_time,
-        avgSpeed: lap.avg_speed,
+        totalMovingTime: lap.total_timer_time,
+        avgSpeed: pick(lap.enhanced_avg_speed, lap.avg_speed),
+        maxSpeed: pick(lap.enhanced_max_speed, lap.max_speed),
         avgHeartRate: lap.avg_heart_rate,
+        maxHeartRate: lap.max_heart_rate,
         avgCadence: lap.avg_cadence,
         avgPower: lap.avg_power,
-        maxSpeed: lap.max_speed,
-        maxHeartRate: lap.max_heart_rate
+        totalAscent: toMeters(lap.total_ascent),
+        totalDescent: toMeters(lap.total_descent)
     }));
 
-    return {
-        summary,
-        points,
-        laps,
-        rawData: data // Keep raw data for advanced use
-    };
+    // The raw parser output is intentionally not kept: nothing reads it, and on
+    // Garmin files it is several times larger than the route itself, which bloats
+    // IndexedDB, JSON export and device sync.
+    return { summary, points, laps };
 }
 
 /**
- * Get elevation profile from points
- * @param {Array} points - GPS points with altitude
- * @returns {Array} Array of {distance, elevation} objects
+ * Build per-point series for the route detail charts, evenly downsampled so
+ * long rides stay fast to render. Each entry keeps `index`, the position of
+ * the sample in `points`, so a chart hover can be mapped back to the map.
+ * @param {Array} points - Route points
+ * @param {number} maxSamples - Upper bound on returned samples
+ * @returns {Array<{index, distance, altitude, heartRate, cadence, speed, power}>}
  */
-export function getElevationProfile(points) {
-    return points
-        .filter(p => p.altitude !== undefined)
-        .map(p => ({
-            distance: p.distance,
-            elevation: p.altitude
-        }));
-}
-
-/**
- * Get heart rate over time/distance
- * @param {Array} points - GPS points with heart rate
- * @returns {Array} Array of {distance, heartRate} objects
- */
-export function getHeartRateData(points) {
-    return points
-        .filter(p => p.heartRate !== undefined)
-        .map(p => ({
-            distance: p.distance,
+export function getChartSeries(points, maxSamples = 600) {
+    if (!points?.length) return [];
+    const step = Math.max(1, Math.ceil(points.length / maxSamples));
+    const series = [];
+    for (let i = 0; i < points.length; i += step) {
+        const p = points[i];
+        series.push({
+            index: i,
+            distance: p.distance != null ? Math.round(p.distance * 100) / 100 : undefined,
+            altitude: p.altitude != null ? Math.round(p.altitude) : undefined,
             heartRate: p.heartRate,
-            timestamp: p.timestamp
-        }));
-}
-
-/**
- * Get power data over time/distance
- * @param {Array} points - GPS points with power
- * @returns {Array} Array of {distance, power} objects
- */
-export function getPowerData(points) {
-    return points
-        .filter(p => p.power !== undefined)
-        .map(p => ({
-            distance: p.distance,
-            power: p.power,
-            timestamp: p.timestamp
-        }));
-}
-
-// Example usage:
-/*
-const fileInput = document.getElementById('fit-file-input');
-fileInput.addEventListener('change', async (e) => {
-  const file = e.target.files[0];
-  if (file) {
-    try {
-      const data = await parseFitFile(file);
-      console.log('Summary:', data.summary);
-      console.log('GPS Points:', data.points.length);
-      console.log('Laps:', data.laps);
-      
-      // Get specific data for charts
-      const elevation = getElevationProfile(data.points);
-      const heartRate = getHeartRateData(data.points);
-      const power = getPowerData(data.points);
-      
-    } catch (error) {
-      console.error('Error parsing FIT file:', error);
+            cadence: p.cadence,
+            speed: p.speed != null ? Math.round(p.speed * 10) / 10 : undefined,
+            power: p.power
+        });
     }
-  }
-});
-*/
+    return series;
+}

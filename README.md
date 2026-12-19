@@ -33,6 +33,12 @@ Plug your GPS into your laptop, open the app, upload the `.fit` file and the app
 - Search by route name
 - Click any route to open an interactive full-screen map
 
+**Route detail**
+- Works with basic GPS units (Van Rysel GPS100) and Garmin bike computers (`enhanced_speed` / `enhanced_altitude` fields)
+- Summary of the ride: distance, speeds, ascent/descent, heart rate, cadence, power, temperature and training effect (whatever the device recorded)
+- Elevation, heart rate, cadence and speed charts along the route; hover the chart to see that point on the map
+- Estimated power (no power meter needed): physics model from speed, elevation, rider weight (read from the Garmin profile) and bike weight. Reasonably accurate on climbs, rough on flat roads (wind and drafting aren't in the file)
+
 **Stats dashboard**
 - Totals across all routes: distance, moving time, calories, number of rides
 
