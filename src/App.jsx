@@ -617,7 +617,7 @@ const App = () => {
                             filteredRoutes.map((route) => (
                                 <Table.Row key={route.id}>
                                     <Table.Cell>
-                                        <Dialog.Root size="cover">
+                                        <Dialog.Root size="full">
                                             <Dialog.Trigger asChild>
                                                 <Link colorPalette="teal">
                                                     {route.routeName}
@@ -626,13 +626,13 @@ const App = () => {
                                             <Dialog.Backdrop />
                                             <Portal>
                                                 <Dialog.Positioner>
-                                                    <Dialog.Content display="flex" flexDirection="column">
+                                                    <Dialog.Content display="flex" flexDirection="column" h="100dvh">
                                                         <Dialog.Header>
                                                             <Dialog.Title>
                                                                 {route.routeName}: {formatDate(new Date(route.summary.startTime.toString()))}
                                                             </Dialog.Title>
                                                         </Dialog.Header>
-                                                        <Dialog.Body flex="1" minH="0">
+                                                        <Dialog.Body flex="1" minH="0" overflow="auto">
                                                             <RouteDetail route={route} />
                                                         </Dialog.Body>
                                                         <Dialog.CloseTrigger asChild>
