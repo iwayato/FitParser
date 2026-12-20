@@ -110,18 +110,34 @@ class RouteStorage {
     }
 
     /**
-     * Update route name
+     * Update a route's name and/or summary fields
      * @param {number} id - Route ID
-     * @param {string} newName - New route name
+     * @param {Object} changes - { routeName?, summary? }; a summary value of null removes the field
      * @returns {Promise<void>}
      */
-    async updateRouteName(id, newName) {
+    async updateRoute(id, { routeName, summary = {} } = {}) {
         if (!this.db) await this.init();
 
         const route = await this.getRouteById(id);
         if (!route) throw new Error('Route not found');
 
-        route.routeName = newName;
+        // Remember the original identity before the first edit, so sync still
+        // recognizes the route after its date or distance are corrected
+        if (!route.originalSummary && ('startTime' in summary || 'totalDistance' in summary)) {
+            route.originalSummary = {
+                startTime: route.summary?.startTime,
+                totalDistance: route.summary?.totalDistance,
+            };
+        }
+
+        if (routeName !== undefined) route.routeName = routeName;
+
+        const nextSummary = { ...route.summary };
+        for (const [key, value] of Object.entries(summary)) {
+            if (value === null) delete nextSummary[key];
+            else nextSummary[key] = value;
+        }
+        route.summary = nextSummary;
 
         return new Promise((resolve, reject) => {
             const transaction = this.db.transaction([STORE_NAME], 'readwrite');

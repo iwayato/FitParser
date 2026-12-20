@@ -12,8 +12,10 @@ import { createOffer, applyAnswer, createAnswer, sendData } from "../utils/webrt
 // Stable identity for a route, used to dedupe during sync. startTime alone can
 // be missing or (rarely) collide, so pair it with the rounded distance. Both
 // devices run the same deployed version, so the key format only needs to match
-// between the two ends of a single sync.
-function routeKey(summary) {
+// between the two ends of a single sync. Routes edited by the user keep their
+// original identity in `originalSummary`, so corrections don't cause duplicates.
+function routeKey(route) {
+    const summary = route?.originalSummary ?? route?.summary;
     const st = summary?.startTime;
     const ts = st ? new Date(st).toISOString() : "";
     const meters = Math.round((summary?.totalDistance || 0) * 1000);
@@ -169,7 +171,7 @@ export default function SyncDialog({ open, onClose, onSyncDone }) {
 
                     const haveSet = new Set(msg.keys);
                     const all = await routeStorage.getAllRoutes();
-                    const missing = all.filter(r => !haveSet.has(routeKey(r.summary)));
+                    const missing = all.filter(r => !haveSet.has(routeKey(r)));
 
                     await sendData(channel, JSON.stringify({ type: "total", count: missing.length }));
                     setSyncProgress({ sent: 0, total: missing.length });
@@ -255,7 +257,7 @@ export default function SyncDialog({ open, onClose, onSyncDone }) {
                     channel.onopen = async () => {
                         setStep(STEP.SYNCING);
                         const all = await routeStorage.getAllRoutes();
-                        const keys = all.map(r => routeKey(r.summary));
+                        const keys = all.map(r => routeKey(r));
                         channel.send(JSON.stringify({ type: "have", keys }));
                         setStatusText("Sending route list to laptop...");
                     };

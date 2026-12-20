@@ -26,7 +26,7 @@ import { HiUpload } from "react-icons/hi";
 import { LuEllipsis, LuMenu, LuChartLine, LuCalendar, LuBrain, LuUpload, LuDownload, LuRefreshCw, LuSparkles } from "react-icons/lu";
 import { parseFitFile } from "./utils/fitParser";
 import { secondsToHHMM, formatDate, formatDateShort } from "./utils/otherParsers";
-import { MdDriveFileRenameOutline, MdDelete } from "react-icons/md"
+import { MdEdit, MdDelete } from "react-icons/md"
 import { CiExport, CiImport } from "react-icons/ci";
 import { IoSearch, IoShareSocialOutline } from "react-icons/io5";
 import { shareRouteImage } from "./utils/routeImageGenerator";
@@ -37,6 +37,7 @@ import CalendarDialog from "./components/CalendarDialog";
 import AICoachDialog from "./components/AICoachDialog";
 import SyncDialog from "./components/SyncDialog";
 import WrappedDialog from "./components/WrappedDialog";
+import EditRouteDialog from "./components/EditRouteDialog";
 
 const SortIcon = ({ direction }) => {
     if (direction === 'asc') {
@@ -53,15 +54,14 @@ const App = () => {
     // States
     const [routes, setRoutes] = useState([])
     const [stats, setStats] = useState()
-    const [newRouteName, setNewRouteName] = useState('')
     const [fileUploadLoader, setFileUploadLoader] = useState(false)
-    const [updateRouteNameLoader, setUpdateRouteLoader] = useState(false)
+    const [routesVersion, setRoutesVersion] = useState(0)
     const [refresh, setRefresh] = useState(false)
     const [exportLoader, setExportLoader] = useState(false)
     const [importLoader, setImportLoader] = useState(false)
     const [sharingRouteId, setSharingRouteId] = useState(null)
     const [actionRoute, setActionRoute] = useState(null)
-    const [renameOpen, setRenameOpen] = useState(false)
+    const [editOpen, setEditOpen] = useState(false)
     const [deleteOpen, setDeleteOpen] = useState(false)
 
     // Dialog open states
@@ -90,7 +90,7 @@ const App = () => {
             setStats(stats)
         }
         getRoutesAndStats()
-    }, [fileUploadLoader, updateRouteNameLoader, refresh, importLoader])
+    }, [fileUploadLoader, routesVersion, refresh, importLoader])
 
     const handleSort = (key) => {
         let direction = 'asc';
@@ -165,13 +165,13 @@ const App = () => {
         }
     }
 
-    const handleUpdateRouteName = async (routeId) => {
-        setUpdateRouteLoader(true)
+    const handleUpdateRoute = async (routeId, changes) => {
         try {
-            await routeStorage.updateRouteName(routeId, newRouteName)
-            setRenameOpen(false)
+            await routeStorage.updateRoute(routeId, changes)
+            setEditOpen(false)
+            setRoutesVersion(v => v + 1)
             toaster.create({
-                title: "Route name changed successfully",
+                title: "Route updated successfully",
                 closable: true,
                 type: 'success',
                 duration: 3000,
@@ -180,15 +180,11 @@ const App = () => {
         catch (error) {
             toaster.create({
                 title: "An error occurred",
-                description: error,
+                description: String(error),
                 closable: true,
                 type: 'error',
                 duration: 10000,
             })
-        }
-        finally {
-            setUpdateRouteLoader(false)
-            setNewRouteName('')
         }
     }
 
@@ -501,8 +497,8 @@ const App = () => {
                                     <MenuItem value="share" onClick={() => handleShareRoute(route)}>
                                         <IoShareSocialOutline /> Share
                                     </MenuItem>
-                                    <MenuItem value="rename" onClick={() => { setActionRoute(route); setRenameOpen(true); }}>
-                                        <MdDriveFileRenameOutline /> Rename
+                                    <MenuItem value="edit" onClick={() => { setActionRoute(route); setEditOpen(true); }}>
+                                        <MdEdit /> Edit
                                     </MenuItem>
                                     <MenuSeparator />
                                     <MenuItem value="delete" color="red.400" onClick={() => { setActionRoute(route); setDeleteOpen(true); }}>
@@ -671,10 +667,10 @@ const App = () => {
                                                     <IoShareSocialOutline /> Share
                                                 </MenuItem>
                                                 <MenuItem
-                                                    value="rename"
-                                                    onClick={() => { setActionRoute(route); setRenameOpen(true); }}
+                                                    value="edit"
+                                                    onClick={() => { setActionRoute(route); setEditOpen(true); }}
                                                 >
-                                                    <MdDriveFileRenameOutline /> Rename
+                                                    <MdEdit /> Edit
                                                 </MenuItem>
                                                 <MenuSeparator />
                                                 <MenuItem
@@ -694,52 +690,13 @@ const App = () => {
                 </Table.Root>
             </Table.ScrollArea>
 
-            {/* Rename dialog */}
-            <Dialog.Root
-                placement="center"
-                open={renameOpen}
-                onOpenChange={({ open }) => { setRenameOpen(open); if (!open) setNewRouteName(''); }}
-            >
-                <Dialog.Backdrop />
-                <Portal>
-                    <Dialog.Positioner>
-                        <Dialog.Content>
-                            <Dialog.Header>
-                                <Dialog.Title>Change route name</Dialog.Title>
-                            </Dialog.Header>
-                            <Dialog.Body>
-                                <List.Root gap={3} p={3}>
-                                    <List.Item>
-                                        Current route name: <b>{actionRoute?.routeName}</b>
-                                    </List.Item>
-                                    <List.Item>
-                                        <Input
-                                            placeholder="New route name"
-                                            size="sm"
-                                            value={newRouteName}
-                                            onChange={(e) => setNewRouteName(e.target.value)}
-                                        />
-                                    </List.Item>
-                                </List.Root>
-                            </Dialog.Body>
-                            <Dialog.Footer>
-                                <Dialog.ActionTrigger asChild>
-                                    <Button variant="outline">Close</Button>
-                                </Dialog.ActionTrigger>
-                                <Button
-                                    colorPalette="green"
-                                    variant="subtle"
-                                    loading={updateRouteNameLoader}
-                                    disabled={newRouteName.trim().length === 0}
-                                    onClick={() => handleUpdateRouteName(actionRoute?.id)}
-                                >
-                                    Update
-                                </Button>
-                            </Dialog.Footer>
-                        </Dialog.Content>
-                    </Dialog.Positioner>
-                </Portal>
-            </Dialog.Root>
+            {/* Edit dialog */}
+            <EditRouteDialog
+                route={actionRoute}
+                open={editOpen}
+                onOpenChange={({ open }) => setEditOpen(open)}
+                onSave={(changes) => handleUpdateRoute(actionRoute?.id, changes)}
+            />
 
             {/* Delete dialog */}
             <Dialog.Root
