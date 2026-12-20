@@ -237,13 +237,6 @@ export async function generateRouteImage(route) {
         drawStatRow(row2Stats, row2Y, 'bold 36px system-ui, -apple-system, sans-serif', '20px system-ui, -apple-system, sans-serif', 42);
     }
 
-    // Branding
-    ctx.fillStyle = DIVIDER;
-    ctx.font = '20px system-ui, -apple-system, sans-serif';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('fit parser', W - 30, H - 16);
-
     return new Promise((resolve) => {
         canvas.toBlob((blob) => resolve(blob), 'image/png');
     });
