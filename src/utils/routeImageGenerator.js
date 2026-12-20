@@ -38,6 +38,125 @@ function truncateText(ctx, text, maxWidth) {
     return truncated + '…';
 }
 
+const TILE_SIZE = 256;
+const TILE_URL = 'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png';
+const TILE_SUBDOMAINS = ['a', 'b', 'c'];
+const MAX_ZOOM = 18;
+const TILE_TIMEOUT_MS = 8000;
+
+// Web Mercator projection: lat/lng -> world pixel coordinates at zoom 0
+function project(lat, lng) {
+    const sin = Math.sin((Math.max(-85.0511, Math.min(85.0511, lat)) * Math.PI) / 180);
+    return {
+        x: TILE_SIZE * (lng + 180) / 360,
+        y: TILE_SIZE * (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)),
+    };
+}
+
+function loadTile(z, x, y) {
+    const n = 2 ** z;
+    const wx = ((x % n) + n) % n;
+    if (y < 0 || y >= n) return Promise.resolve(null);
+    const s = TILE_SUBDOMAINS[Math.abs(wx + y) % TILE_SUBDOMAINS.length];
+    const url = TILE_URL.replace('{s}', s).replace('{z}', z).replace('{x}', wx).replace('{y}', y);
+    return new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        const timer = setTimeout(() => resolve(null), TILE_TIMEOUT_MS);
+        img.onload = () => { clearTimeout(timer); resolve(img); };
+        img.onerror = () => { clearTimeout(timer); resolve(null); };
+        img.src = url;
+    });
+}
+
+async function drawMap(ctx, points, mx, my, mw, mh) {
+    const projected = points.map(p => project(p.lat, p.lng));
+    const xs = projected.map(p => p.x);
+    const ys = projected.map(p => p.y);
+    const minX = Math.min(...xs), maxX = Math.max(...xs);
+    const minY = Math.min(...ys), maxY = Math.max(...ys);
+
+    // Fractional zoom that fits the route inside the map area with padding
+    const fitW = Math.max(maxX - minX, 1e-9);
+    const fitH = Math.max(maxY - minY, 1e-9);
+    const zoomF = Math.min(
+        MAX_ZOOM,
+        Math.log2(Math.min((mw - MAP_PAD * 2) / fitW, (mh - MAP_PAD * 2) / fitH))
+    );
+    // Fetch tiles one level above and downscale them, so the image stays sharp
+    const tileZoom = Math.max(0, Math.min(MAX_ZOOM, Math.ceil(zoomF)));
+    const worldScale = 2 ** zoomF;
+    const tileScale = 2 ** (zoomF - tileZoom);
+    const drawnTile = TILE_SIZE * tileScale;
+
+    const cx = ((minX + maxX) / 2) * worldScale;
+    const cy = ((minY + maxY) / 2) * worldScale;
+    const left = cx - mw / 2;
+    const top = cy - mh / 2;
+    const toCanvas = (p) => ({ x: mx + p.x * worldScale - left, y: my + p.y * worldScale - top });
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mx, my, mw, mh);
+    ctx.clip();
+    ctx.fillStyle = '#e5e3df';
+    ctx.fillRect(mx, my, mw, mh);
+
+    // Tiles
+    const tx0 = Math.floor(left / drawnTile);
+    const tx1 = Math.floor((left + mw) / drawnTile);
+    const ty0 = Math.floor(top / drawnTile);
+    const ty1 = Math.floor((top + mh) / drawnTile);
+    const jobs = [];
+    for (let tx = tx0; tx <= tx1; tx++) {
+        for (let ty = ty0; ty <= ty1; ty++) {
+            jobs.push(loadTile(tileZoom, tx, ty).then(img => ({ img, tx, ty })));
+        }
+    }
+    const tiles = await Promise.all(jobs);
+    for (const { img, tx, ty } of tiles) {
+        if (!img) continue;
+        const dx = mx + tx * drawnTile - left;
+        const dy = my + ty * drawnTile - top;
+        // +1 avoids hairline seams between scaled tiles
+        ctx.drawImage(img, Math.floor(dx), Math.floor(dy), Math.ceil(drawnTile) + 1, Math.ceil(drawnTile) + 1);
+    }
+
+    // Route line (matches the Leaflet polyline: blue, weight 5)
+    const pts = projected.map(toCanvas);
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.strokeStyle = 'blue';
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = 6;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+
+    // Start / end markers (green / red, like the detail map)
+    const drawDot = (p, color) => {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 12, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+    };
+    drawDot(pts[0], 'green');
+    drawDot(pts[pts.length - 1], 'red');
+
+    // Attribution (required by OpenStreetMap)
+    const attribution = '© OpenStreetMap contributors';
+    ctx.font = '16px system-ui, -apple-system, sans-serif';
+    const aw = ctx.measureText(attribution).width + 16;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+    ctx.fillRect(mx + mw - aw, my + mh - 26, aw, 26);
+    ctx.fillStyle = '#333';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(attribution, mx + mw - 8, my + mh - 13);
+    ctx.restore();
+}
+
 export async function generateRouteImage(route) {
     const canvas = document.createElement('canvas');
     canvas.width = W;
@@ -68,88 +187,9 @@ export async function generateRouteImage(route) {
         ctx.fillText(formatDate(new Date(summary.startTime.toString())), W / 2, 96);
     }
 
-    // Map drawing
+    // Map drawing (same tiles and styling as the route detail map)
     if (points?.length > 1) {
-        const lats = points.map(p => p.lat);
-        const lngs = points.map(p => p.lng);
-        const minLat = Math.min(...lats);
-        const maxLat = Math.max(...lats);
-        const minLng = Math.min(...lngs);
-        const maxLng = Math.max(...lngs);
-
-        const latRange = maxLat - minLat || 0.001;
-        const lngRange = maxLng - minLng || 0.001;
-        const avgLat = (minLat + maxLat) / 2;
-
-        // Correct lng for latitude distortion
-        const lngCorr = lngRange * Math.cos((avgLat * Math.PI) / 180);
-
-        const drawW = W - MAP_PAD * 2;
-        const drawH = MAP_H - MAP_PAD * 2;
-        const scale = Math.min(drawH / latRange, drawW / lngCorr);
-
-        const routeW = lngCorr * scale;
-        const routeH = latRange * scale;
-        const ox = (W - routeW) / 2;
-        const oy = MAP_Y + MAP_PAD + (drawH - routeH) / 2;
-
-        const toX = (lng) => ox + (lng - minLng) * Math.cos((avgLat * Math.PI) / 180) * scale;
-        const toY = (lat) => oy + (maxLat - lat) * scale;
-
-        // Glow pass
-        ctx.save();
-        ctx.shadowColor = ACCENT;
-        ctx.shadowBlur = 20;
-        ctx.beginPath();
-        ctx.moveTo(toX(points[0].lng), toY(points[0].lat));
-        for (let i = 1; i < points.length; i++) {
-            ctx.lineTo(toX(points[i].lng), toY(points[i].lat));
-        }
-        ctx.strokeStyle = ACCENT + '50';
-        ctx.lineWidth = 12;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.stroke();
-        ctx.restore();
-
-        // Main route line with gradient
-        const p0x = toX(points[0].lng);
-        const p0y = toY(points[0].lat);
-        const pNx = toX(points[points.length - 1].lng);
-        const pNy = toY(points[points.length - 1].lat);
-        const lineGrad = ctx.createLinearGradient(p0x, p0y, pNx, pNy);
-        lineGrad.addColorStop(0, '#4ade80');
-        lineGrad.addColorStop(0.5, ACCENT);
-        lineGrad.addColorStop(1, '#f87171');
-
-        ctx.beginPath();
-        ctx.moveTo(p0x, p0y);
-        for (let i = 1; i < points.length; i++) {
-            ctx.lineTo(toX(points[i].lng), toY(points[i].lat));
-        }
-        ctx.strokeStyle = lineGrad;
-        ctx.lineWidth = 4;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.stroke();
-
-        // Start marker
-        ctx.beginPath();
-        ctx.arc(p0x, p0y, 10, 0, Math.PI * 2);
-        ctx.fillStyle = '#4ade80';
-        ctx.fill();
-        ctx.strokeStyle = TEXT_PRIMARY;
-        ctx.lineWidth = 2.5;
-        ctx.stroke();
-
-        // End marker
-        ctx.beginPath();
-        ctx.arc(pNx, pNy, 10, 0, Math.PI * 2);
-        ctx.fillStyle = '#f87171';
-        ctx.fill();
-        ctx.strokeStyle = TEXT_PRIMARY;
-        ctx.lineWidth = 2.5;
-        ctx.stroke();
+        await drawMap(ctx, points, 0, MAP_Y, W, MAP_H);
     }
 
     // Divider
@@ -169,7 +209,6 @@ export async function generateRouteImage(route) {
     ];
 
     const row2Candidates = [];
-    if (summary?.totalCalories) row2Candidates.push({ label: 'Calories', value: `${Math.round(summary.totalCalories)} kcal` });
     if (summary?.totalAscent) row2Candidates.push({ label: 'Ascent', value: `${Math.round(summary.totalAscent)} m` });
     if (summary?.maxSpeed) row2Candidates.push({ label: 'Max Speed', value: `${Math.round(summary.maxSpeed * 10) / 10} km/h` });
     if (summary?.avgHeartRate) row2Candidates.push({ label: 'Avg HR', value: `${Math.round(summary.avgHeartRate)} bpm` });
@@ -211,12 +250,16 @@ export async function generateRouteImage(route) {
 }
 
 export async function shareRouteImage(route) {
-    const blob = await generateRouteImage(route);
+    const blobPromise = generateRouteImage(route);
 
     if (navigator.clipboard?.write) {
-        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        // Passing the promise (not the blob) keeps the user gesture valid in Safari
+        // while the map tiles are still loading
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blobPromise })]);
         return 'copied';
     }
+
+    const blob = await blobPromise;
 
     // Fallback: download the image
     const safeName = (route.routeName || 'route').replace(/[^a-z0-9_\-]/gi, '_');
