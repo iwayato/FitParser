@@ -8,7 +8,10 @@ import { LuMoon, LuSun } from 'react-icons/lu'
 
 export function ColorModeProvider(props) {
   return (
-    <ThemeProvider attribute='class' disableTransitionOnChange {...props} />
+    // next-themes renders an inline <script> meant for server rendering; in this
+    // client-only app React never runs it (and React 19.2+ warns about it), so it
+    // is marked as a data block. The theme is applied by next-themes' effect.
+    <ThemeProvider attribute='class' disableTransitionOnChange scriptProps={{ type: 'application/json' }} {...props} />
   )
 }
 

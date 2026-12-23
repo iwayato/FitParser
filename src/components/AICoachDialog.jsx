@@ -2,47 +2,480 @@ import {
     Dialog,
     CloseButton,
     Button,
-    Portal,
     VStack,
     Box,
     Text,
     Progress,
     HStack,
     Spinner,
+    Badge,
+    SimpleGrid,
+    Skeleton,
+    SkeletonText,
+    Stat,
+    Flex,
+    IconButton,
+    Code,
+    useBreakpointValue,
 } from "@chakra-ui/react";
-import { useState, useEffect } from "react";
-import { LuBrain } from "react-icons/lu";
-import { CreateMLCEngine } from "@mlc-ai/web-llm";
-import routeStorage from "../utils/routeStorage";
-import { buildTrainingPrompt } from "../utils/trainingAnalyzer";
+import { useState, useEffect, useRef } from "react";
+import {
+    LuBrain, LuUserCog, LuTriangleAlert, LuGauge, LuBatteryCharging, LuTrendingUp,
+    LuCalendarDays, LuTarget, LuInfo, LuRefreshCw, LuHeartPulse, LuCpu,
+    LuCircleCheck, LuCircleAlert, LuCircleX, LuClipboardList, LuServer, LuSparkles, LuPanelRightClose, LuPanelRightOpen, LuMessagesSquare,
+} from "react-icons/lu";
+import {
+    buildCoachRequest,
+    RESPONSE_SCHEMA,
+    SECTIONS,
+    parseSections,
+    findUnverifiedNumbers,
+    analyzeWithPlanCheck,
+    checkPlan,
+    buildChatMessages,
+    suggestedQuestions,
+    applyTodayGuard,
+} from "../utils/trainingAnalyzer";
+import { dataRequirements } from "../utils/dataRequirements";
+import { detectOllama, streamOllamaChat, loadOllamaSettings, saveOllamaSettings, unloadOllamaModel } from "../utils/ollamaClient";
+import { loadProfile, saveProfile, isProfileEmpty } from "../utils/coachProfile";
+import CoachProfileForm from "./CoachProfileForm";
+import OllamaSettingsForm from "./OllamaSettingsForm";
+import { CoachChatMessages, CoachChatComposer, CoachChatHeader } from "./CoachChat";
 
 const MODEL_ID = "Phi-3.5-mini-instruct-q4f16_1-MLC";
 
 // Persist engine across open/close cycles so we don't re-download
 let globalEngine = null;
 
-const AICoachDialog = ({ open, onOpenChange }) => {
-    const [phase, setPhase] = useState("idle"); // idle | loading | analyzing | done | error
+const SECTION_ICONS = {
+    carga: LuGauge,
+    recuperacion: LuBatteryCharging,
+    tendencia: LuTrendingUp,
+    plan: LuCalendarDays,
+    enfoque: LuTarget,
+};
+
+const RECOVERY_PALETTE = {
+    "descanso": "red",
+    "descanso o muy suave": "red",
+    "suave": "orange",
+    "entrenar": "green",
+};
+
+const LOAD_PALETTE = {
+    "baja": "blue",
+    "óptima": "green",
+    "elevada": "orange",
+    "muy alta": "red",
+    "retorno": "blue",
+    "sin base": "gray",
+};
+
+const signed = (n) => `${n >= 0 ? "+" : ""}${n}`;
+const formatSince = (hours) => (hours < 48 ? `${hours} h` : `${Math.round(hours / 24)} d`);
+
+// Bold **text** inside a section
+const renderInline = (text) =>
+    text.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
+        part.startsWith("**") && part.endsWith("**")
+            ? <Text as="span" key={i} fontWeight="semibold">{part.slice(2, -2)}</Text>
+            : part
+    );
+
+// The plan usually reads "Semana 1 (…): … Semana 2 (…): …": one line per week
+const renderSectionText = (key, text) => {
+    const lines = key === "plan" ? text.split(/\s+(?=Semana \d)/) : [text];
+    return lines.map((line, i) => (
+        <Text key={i} fontSize="sm" lineHeight="tall" mt={i ? 2 : 0}>{renderInline(line)}</Text>
+    ));
+};
+
+const Card = ({ children, ...props }) => (
+    <Box borderWidth="1px" rounded="lg" p={4} bg="bg.panel" {...props}>{children}</Box>
+);
+
+const RecoveryCard = ({ recovery, today, last }) => {
+    const palette = RECOVERY_PALETTE[recovery.decision] || "gray";
+    return (
+        <Card borderColor={`${palette}.muted`} bg={`${palette}.subtle`}>
+            <HStack justify="space-between" align="start" gap={3}>
+                <VStack align="start" gap={1}>
+                    <Text fontSize="xs" fontWeight="medium" color={`${palette}.fg`} textTransform="uppercase" letterSpacing="wide">
+                        Hoy
+                    </Text>
+                    <Text fontSize="2xl" fontWeight="bold" lineHeight="short" _firstLetter={{ textTransform: "uppercase" }}>
+                        {today?.done ? "Listo por hoy" : recovery.decision}
+                    </Text>
+                    <Text fontSize="sm" fontWeight="medium">
+                        {today && (today.kind !== "descanso" || today.done) ? today.text.charAt(0).toUpperCase() + today.text.slice(1) : recovery.detail}
+                    </Text>
+                    <Text fontSize="sm" color="fg.muted">Motivo: {recovery.reason}.</Text>
+                </VStack>
+                <Box color={`${palette}.fg`} fontSize="2xl" mt={1}><LuBatteryCharging /></Box>
+            </HStack>
+            <Text fontSize="xs" color="fg.muted" mt={3}>
+                Última salida hace {formatSince(last.hoursSince)}
+                {last.hard && " · exigente"}
+                {last.long && " · larga"}
+            </Text>
+        </Card>
+    );
+};
+
+const MetricStat = ({ label, value, unit, help, badge }) => (
+    <Stat.Root borderWidth="1px" rounded="md" px={3} py={2} size="sm">
+        <Stat.Label fontSize="xs">{label}</Stat.Label>
+        <HStack gap={2} align="baseline" wrap="wrap">
+            <Stat.ValueText fontSize="lg" alignItems="baseline">
+                {value} {unit && <Stat.ValueUnit>{unit}</Stat.ValueUnit>}
+            </Stat.ValueText>
+            {badge}
+        </HStack>
+        {help && <Text fontSize="xs" color="fg.muted">{help}</Text>}
+    </Stat.Root>
+);
+
+const MetricsGrid = ({ m }) => {
+    const vt = m.volumeTrend;
+    return (
+        <SimpleGrid columns={{ base: 2, md: 4 }} gap={2}>
+            <MetricStat
+                label="Carga 7 días"
+                value={m.load.ratio ?? "–"}
+                unit={m.load.ratio != null ? "× base" : undefined}
+                badge={<Badge size="sm" colorPalette={LOAD_PALETTE[m.load.status] || "gray"}>{m.load.status}</Badge>}
+            />
+            {vt ? (
+                <MetricStat
+                    label="Volumen"
+                    value={vt.recentHoursPerWeek}
+                    unit="h/sem"
+                    help={`${signed(vt.changePct)}% vs 4 semanas previas`}
+                />
+            ) : (
+                <MetricStat label="Última semana" value={m.weeks[0].hours} unit="h" />
+            )}
+            <MetricStat
+                label="Plan semana 1"
+                value={m.plan.week1Hours}
+                unit="h"
+                help={`máx. ${m.plan.hardSessionsPerWeek} ${m.plan.hardSessionsPerWeek === 1 ? "sesión intensa" : "sesiones intensas"}`}
+            />
+            <MetricStat
+                label="Salida más larga"
+                value={m.plan.longestRideHours}
+                unit="h"
+                help="sugerida para estas semanas"
+            />
+        </SimpleGrid>
+    );
+};
+
+const REQUIREMENT_STATUS = {
+    falta: { palette: "red", label: "Falta", Icon: LuCircleX },
+    parcial: { palette: "orange", label: "Incompleto", Icon: LuCircleAlert },
+    ok: { palette: "green", label: "Listo", Icon: LuCircleCheck },
+};
+
+const RequirementItem = ({ req, onEditProfile, showHrCta }) => {
+    const { palette, label, Icon } = REQUIREMENT_STATUS[req.status];
+    return (
+        <Box as="li" listStyleType="none" borderTopWidth="1px" pt={3}>
+            <HStack align="start" gap={3}>
+                <Box color={`${palette}.fg`} mt="3px" flexShrink={0}><Icon /></Box>
+                <VStack align="stretch" gap={1} flex="1" minW={0}>
+                    <HStack gap={2} wrap="wrap">
+                        <Text fontSize="sm" fontWeight="semibold">{req.label}</Text>
+                        <Badge size="sm" colorPalette={palette} variant="subtle">{label}</Badge>
+                    </HStack>
+                    <Text fontSize="xs" color="fg.muted">Tienes: {req.have}.</Text>
+                    <Text fontSize="sm">Sin esto no puedo concluir sobre {req.unlocks}.</Text>
+                    <Text fontSize="sm"><Text as="span" fontWeight="medium">Cómo conseguirlo:</Text> {req.action}</Text>
+                    <Box as="details" fontSize="xs" color="fg.muted">
+                        <Box as="summary" cursor="pointer" w="fit-content" _hover={{ color: "fg" }}>Por qué importa</Box>
+                        <Text mt={1} lineHeight="tall">Necesito {req.need}. {req.why}</Text>
+                    </Box>
+                    {req.cta === "hrMax" && showHrCta && (
+                        <Button size="xs" variant="outline" alignSelf="start" mt={1} onClick={onEditProfile}>
+                            <LuHeartPulse /> Agregar mi FC máxima
+                        </Button>
+                    )}
+                </VStack>
+            </HStack>
+        </Box>
+    );
+};
+
+/** What the coach still needs to make conclusive observations, and why. */
+const RequirementsCard = ({ requirements, showHrCta, onEditProfile }) => {
+    const pending = requirements.filter(r => r.status !== "ok");
+    const ready = requirements.filter(r => r.status === "ok");
+    if (!pending.length) {
+        return (
+            <HStack gap={2} fontSize="sm" color="green.fg">
+                <LuCircleCheck />
+                <Text>Tengo todos los datos necesarios para observaciones concluyentes.</Text>
+            </HStack>
+        );
+    }
+    return (
+        <Card bg="bg.subtle">
+            <HStack gap={2} mb={1}>
+                <Box color="purple.fg"><LuClipboardList /></Box>
+                <Text fontSize="sm" fontWeight="semibold">Datos que necesito para un análisis concluyente</Text>
+            </HStack>
+            <Text fontSize="xs" color="fg.muted" mb={3}>
+                {ready.length} de {requirements.length} listos. Mientras falten, no saco conclusiones sobre lo que dependa de ellos.
+            </Text>
+            <VStack as="ul" align="stretch" gap={3}>
+                {pending.map(r => <RequirementItem key={r.key} req={r} showHrCta={showHrCta} onEditProfile={onEditProfile} />)}
+            </VStack>
+            {ready.length > 0 && (
+                <HStack gap={2} mt={3} pt={3} borderTopWidth="1px" fontSize="xs" color="fg.muted" wrap="wrap">
+                    <Box color="green.fg"><LuCircleCheck /></Box>
+                    <Text>Listo: {ready.map(r => `${r.label} (${r.have})`).join(" · ")}</Text>
+                </HStack>
+            )}
+        </Card>
+    );
+};
+
+const SectionCard = ({ section, text }) => {
+    const Icon = SECTION_ICONS[section.key] || LuInfo;
+    return (
+        <Card>
+            <HStack gap={2} mb={2}>
+                <Box color="fg.muted"><Icon /></Box>
+                <Text fontWeight="semibold" fontSize="sm">{section.label}</Text>
+            </HStack>
+            {text
+                ? renderSectionText(section.key, text)
+                : <SkeletonText noOfLines={2} gap={2} />}
+        </Card>
+    );
+};
+
+const CHAT_OPEN_KEY = "coachChatOpen";
+
+/** Analyze button, with a reminder to open Ollama before falling back to the (2.3 GB) browser model. */
+const OllamaNotice = ({ settings, status, onAnalyze, onBrowser, onRecheck, onSettings }) => {
+    if (!settings.enabled) {
+        return (
+            <HStack gap={3} wrap="wrap">
+                <Button size="sm" colorPalette="purple" onClick={onBrowser}><LuSparkles /> Analizar con IA</Button>
+                <Text fontSize="xs" color="fg.subtle">
+                    Con el modelo del navegador (~2.3 GB la primera vez). Ollama está desactivado en la{" "}
+                    <Button variant="plain" size="xs" h="auto" p={0} colorPalette="purple" onClick={onSettings}>configuración</Button>.
+                </Text>
+            </HStack>
+        );
+    }
+    if (!status) {
+        return (
+            <HStack gap={2} fontSize="xs" color="fg.muted">
+                <Spinner size="xs" /> <Text>Buscando Ollama…</Text>
+            </HStack>
+        );
+    }
+    if (status.available) {
+        return (
+            <HStack gap={3} wrap="wrap">
+                <Button size="sm" colorPalette="purple" onClick={onAnalyze}><LuSparkles /> Analizar con IA</Button>
+                <HStack gap={1} fontSize="xs" color="fg.subtle">
+                    <Box color="green.fg"><LuCircleCheck /></Box>
+                    <Text>Ollama conectado ({status.model})</Text>
+                </HStack>
+            </HStack>
+        );
+    }
+    return (
+        <VStack align="stretch" gap={3}>
+            <HStack align="start" gap={2} p={3} rounded="md" bg="orange.subtle" color="orange.fg" fontSize="sm">
+                <Box mt="3px"><LuTriangleAlert /></Box>
+                <VStack align="start" gap={1}>
+                    <Text fontWeight="medium">Abre Ollama antes de analizar</Text>
+                    <Text fontSize="xs">
+                        Ollama {status.reason}. Abre la app Ollama (o ejecuta <Code size="sm">ollama serve</Code>) y comprueba de nuevo.
+                        Sin Ollama se usa el modelo del navegador: descarga ~2.3 GB la primera vez y es más lento y menos preciso.
+                    </Text>
+                </VStack>
+            </HStack>
+            <HStack gap={2} wrap="wrap">
+                <Button size="sm" colorPalette="purple" onClick={onRecheck}><LuRefreshCw /> Comprobar de nuevo</Button>
+                <Button size="sm" variant="outline" onClick={onBrowser}>Usar el modelo del navegador</Button>
+                <Button size="sm" variant="ghost" onClick={onSettings}><LuServer /> Configurar</Button>
+            </HStack>
+        </VStack>
+    );
+};
+
+const AICoachDialog = ({ routes, open, onOpenChange }) => {
+    const [phase, setPhase] = useState("idle"); // idle | ready (metrics only) | loading | analyzing | done | error
     const [progress, setProgress] = useState(0);
     const [progressText, setProgressText] = useState("");
     const [isCached, setIsCached] = useState(false);
-    const [analysis, setAnalysis] = useState("");
+    const [metrics, setMetrics] = useState(null);
+    const [sections, setSections] = useState({});
+    const [rawText, setRawText] = useState("");
     const [errorMsg, setErrorMsg] = useState("");
+    const [provider, setProvider] = useState(null); // { name, model, note? }
+    const [profile, setProfile] = useState(loadProfile);
+    const [view, setView] = useState("analysis"); // analysis | profile | ollama
+    const [ollamaSettings, setOllamaSettings] = useState(loadOllamaSettings);
+    // Chat about the analysis: [{ role, content, stopped? }]; streaming = reply being written
+    const [chat, setChat] = useState([]);
+    const [chatStreaming, setChatStreaming] = useState(null);
+    const [chatError, setChatError] = useState("");
+    const requestRef = useRef(null); // facts the analysis was based on
+    const chatAbortRef = useRef(null);
+    const bodyRef = useRef(null);
+    const chatRef = useRef(null);
+    // Wide screens: chat in its own column to the right of the analysis
+    const split = useBreakpointValue({ base: false, lg: true }, { ssr: false });
+    const [chatOpen, setChatOpen] = useState(() => localStorage.getItem(CHAT_OPEN_KEY) !== "false");
+    const preparedRoutesRef = useRef(null); // routes the metrics on screen were computed from
+    const [unverified, setUnverified] = useState([]);
+    const [planIssues, setPlanIssues] = useState([]);
+    const [fixingPlan, setFixingPlan] = useState(false);
+    const [planFallback, setPlanFallback] = useState(false);
+    // Ollama reachability, checked when the coach opens: null while checking, else detectOllama's result
+    const [ollamaStatus, setOllamaStatus] = useState(null);
+    const usedOllamaRef = useRef(null); // settings of the Ollama model this dialog loaded, to free it
 
-    const runAnalysis = async () => {
-        setAnalysis("");
+    const chatBusy = chatStreaming != null;
+    const busy = phase === "loading" || phase === "analyzing" || chatBusy;
+
+    const stopChat = () => {
+        chatAbortRef.current?.abort();
+        if (globalEngine && provider?.name === "WebLLM") globalEngine.interruptGenerate();
+    };
+
+    const resetChat = () => {
+        stopChat();
+        setChat([]);
+        setChatStreaming(null);
+        setChatError("");
+    };
+
+    const toggleChat = () => {
+        setChatOpen(o => {
+            localStorage.setItem(CHAT_OPEN_KEY, String(!o));
+            return !o;
+        });
+    };
+
+    const checkOllama = async (settings = ollamaSettings) => {
+        setOllamaStatus(null);
+        const status = await detectOllama(settings);
+        setOllamaStatus(status);
+        return status;
+    };
+
+    /** Rule-based metrics only (instant, no model): the AI analysis runs when asked for. */
+    const prepare = (currentProfile = profile) => {
+        stopChat();
+        setSections({});
+        setRawText("");
         setErrorMsg("");
+        setUnverified([]);
+        setPlanIssues([]);
+        setFixingPlan(false);
+        setPlanFallback(false);
+        resetChat();
+        setProvider(null);
+        requestRef.current = null;
+        preparedRoutesRef.current = routes;
+        const request = buildCoachRequest(routes, { profile: currentProfile });
+        setMetrics(request?.metrics ?? null);
+        if (!request) {
+            setErrorMsg("No hay datos de entrenamiento. Sube algunos archivos FIT primero.");
+            setPhase("error");
+            return;
+        }
+        setPhase("ready");
+        checkOllama();
+    };
+
+    /**
+     * browser: use the in-browser model even though Ollama is enabled. Without it, an
+     * unreachable Ollama stops here and asks the user to open it (WebLLM downloads ~2.3 GB).
+     */
+    const runAnalysis = async (currentProfile = profile, { browser = false } = {}) => {
+        preparedRoutesRef.current = routes;
+        setSections({});
+        setRawText("");
+        setErrorMsg("");
+        setUnverified([]);
+        setPlanIssues([]);
+        setFixingPlan(false);
+        setPlanFallback(false);
+        resetChat();
+        let usingWebLLM = false;
 
         try {
+            setPhase("analyzing");
+
+            // Metrics are rule-based: show them right away, before the model answers
+            let request = buildCoachRequest(routes, { profile: currentProfile });
+            if (!request) {
+                setMetrics(null);
+                setErrorMsg("No hay datos de entrenamiento. Sube algunos archivos FIT primero.");
+                setPhase("error");
+                return;
+            }
+            setMetrics(request.metrics);
+
+            // Prefer local Ollama; fall back to in-browser WebLLM with a compact prompt
+            const ollama = await detectOllama(ollamaSettings);
+            setOllamaStatus(ollama);
+            if (!ollama.available && ollamaSettings.enabled && !browser) {
+                // Back to the start: the card asks to open Ollama, or to use the browser model
+                setPhase("ready");
+                return;
+            }
+            if (!ollama.available) request = buildCoachRequest(routes, { profile: currentProfile, compact: true });
+            requestRef.current = request;
+
+            const finish = (raw, text, issues = raw.plan ? checkPlan(raw.plan, request.metrics.plan).issues : []) => {
+                const parsed = applyTodayGuard(raw, request.metrics);
+                setSections(parsed);
+                setRawText(Object.keys(parsed).length ? "" : text);
+                setUnverified(findUnverifiedNumbers(parsed, request.facts));
+                setPlanIssues(issues);
+                setFixingPlan(false);
+                setPhase("done");
+            };
+
+            if (ollama.available) {
+                usedOllamaRef.current = ollamaSettings;
+                setProvider({ name: "Ollama", model: ollama.model });
+                // Structured output: rendered once complete, since partial JSON isn't readable.
+                // If the plan's sessions don't add up to the weekly targets, the model is asked once to fix it.
+                const { sections: parsed, raw, planIssues: issues, planFallback: fallback } = await analyzeWithPlanCheck(
+                    request,
+                    (messages) => streamOllamaChat(messages, { format: RESPONSE_SCHEMA }),
+                    { onRetry: () => setFixingPlan(true) },
+                );
+                setPlanFallback(fallback);
+                finish(parsed, raw, issues);
+                return;
+            }
+
+            usingWebLLM = true;
+            setProvider({ name: "WebLLM", model: MODEL_ID, note: `Ollama ${ollama.reason}` });
+
             if (!globalEngine) {
                 setPhase("loading");
                 setProgress(0);
-                setProgressText("Initializing...");
+                setProgressText("Iniciando...");
 
-                const cache = await caches.open('webllm/model');
+                const cache = await caches.open("webllm/model");
                 const keys = await cache.keys();
-                setIsCached(keys.some(req => req.url.includes('Phi-3.5-mini')));
+                setIsCached(keys.some(req => req.url.includes("Phi-3.5-mini")));
 
+                // WebLLM is ~6 MB of JS: only fetched when Ollama isn't available
+                const { CreateMLCEngine } = await import("@mlc-ai/web-llm");
                 globalEngine = await CreateMLCEngine(MODEL_ID, {
                     initProgressCallback: (report) => {
                         setProgress(Math.round((report.progress || 0) * 100));
@@ -52,133 +485,416 @@ const AICoachDialog = ({ open, onOpenChange }) => {
             }
 
             setPhase("analyzing");
-            const routes = await routeStorage.getAllRoutes();
-            const prompt = buildTrainingPrompt(routes);
-
-            if (!prompt) {
-                setErrorMsg("No training data found. Upload some FIT files first.");
-                setPhase("error");
-                return;
-            }
 
             const stream = await globalEngine.chat.completions.create({
-                messages: [{ role: "user", content: prompt }],
+                messages: request.messages,
                 stream: true,
-                temperature: 0.5,
+                temperature: 0.3,
                 max_tokens: 900,
             });
 
+            // Fill section cards as the text streams in
             let full = "";
             for await (const chunk of stream) {
                 full += chunk.choices[0]?.delta?.content || "";
-                setAnalysis(full);
+                setSections(parseSections(full));
             }
-            setPhase("done");
+            finish(parseSections(full), full);
         }
         catch (err) {
             console.error(err);
-            globalEngine = null;
-            setErrorMsg(err.message || "An error occurred loading the model.");
+            if (usingWebLLM) globalEngine = null;
+            setErrorMsg(err.message || "Ocurrió un error al cargar el modelo.");
             setPhase("error");
         }
     };
 
+    const handleSaveProfile = (draft) => {
+        const saved = saveProfile(draft);
+        setProfile(saved);
+        setView("analysis");
+        prepare(saved);
+    };
+
+    const handleSaveOllama = (draft) => {
+        const saved = saveOllamaSettings(draft);
+        setOllamaSettings(saved);
+        setView("analysis");
+        // The provider may have changed: the next analysis and chat use the new settings
+        if (phase !== "ready") prepare();
+        else checkOllama(saved);
+    };
+
+    const sendChat = async (text) => {
+        const history = [...chat, { role: "user", content: text }];
+        setChat(history);
+        setChatError("");
+        setChatStreaming("");
+        const notes = [];
+        if (planFallback) notes.push("El plan del modelo no sumaba las horas indicadas; se reemplazó por el plan calculado por las reglas.");
+        if (planIssues.length) notes.push(`El plan no cuadra con las pautas calculadas: ${planIssues.join("; ")}.`);
+        if (unverified.length) notes.push(`Números que no aparecen en los datos (podrían ser inventados): ${unverified.map(u => `${u.value} (${u.section})`).join(", ")}.`);
+        const messages = buildChatMessages({ facts: requestRef.current.facts, sections, rawText, notes }, history);
+        let reply = "";
+        let stopped = false;
+        const onToken = (t) => { reply = t; setChatStreaming(t); };
+        try {
+            if (provider?.name === "Ollama") {
+                usedOllamaRef.current = ollamaSettings;
+                const controller = new AbortController();
+                chatAbortRef.current = controller;
+                reply = await streamOllamaChat(messages, { onToken, signal: controller.signal, temperature: 0.5, maxTokens: 700 });
+            }
+            else {
+                const stream = await globalEngine.chat.completions.create({ messages, stream: true, temperature: 0.5, max_tokens: 600 });
+                for await (const chunk of stream) {
+                    onToken(reply + (chunk.choices[0]?.delta?.content || ""));
+                    if (chunk.choices[0]?.finish_reason === "abort") stopped = true;
+                }
+            }
+        }
+        catch (err) {
+            if (err.name === "AbortError") stopped = true;
+            else {
+                console.error(err);
+                setChatError(`No pude responder: ${err.message || "error desconocido"}.`);
+            }
+        }
+        finally {
+            chatAbortRef.current = null;
+            setChatStreaming(null);
+        }
+        if (reply.trim()) setChat(h => [...h, { role: "assistant", content: reply.trim(), ...(stopped && { stopped: true }) }]);
+        else if (stopped) setChat(h => [...h, { role: "assistant", content: "…", stopped: true }]);
+    };
+
+    // Keep the latest message in view while it's written, unless the user scrolled up to read
+    const chatLength = chat.length;
     useEffect(() => {
-        if (open) runAnalysis();
+        const el = split ? (chatOpen ? chatRef.current : null) : bodyRef.current;
+        if (!el || (chatLength === 0 && chatStreaming == null)) return;
+        const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+        const lastIsUser = chat.at(-1)?.role === "user";
+        if (nearBottom || (lastIsUser && chatStreaming === "")) el.scrollTo({ top: el.scrollHeight });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [chatLength, chatStreaming]);
+
+    // Stop a reply in progress when the dialog closes
+    useEffect(() => {
+        if (!open) chatAbortRef.current?.abort();
     }, [open]);
 
-    const handleOpenChange = (e) => {
-        onOpenChange(e);
-    };
+    // Free Ollama's memory when the coach closes, once nothing is running (an analysis
+    // keeps going after closing: the model is freed when it ends). Reopening reloads it
+    // in a few seconds.
+    useEffect(() => {
+        if (!open && !busy && usedOllamaRef.current) {
+            unloadOllamaModel(usedOllamaRef.current);
+            usedOllamaRef.current = null;
+        }
+    }, [open, busy]);
 
-    // Render markdown-like text: bold **text**, headings with #
-    const renderAnalysis = (text) => {
-        return text.split('\n').map((line, i) => {
-            // Heading lines
-            if (line.startsWith('# ')) {
-                return <Text key={i} fontWeight="bold" fontSize="md" mt={3}>{line.slice(2)}</Text>;
-            }
-            if (line.startsWith('## ') || line.match(/^\d+\.\s*\*\*/)) {
-                // Section like "1. **Training Load**" or "## Training Load"
-                const clean = line.replace(/^#+\s*/, '').replace(/^\d+\.\s*/, '');
-                return <Text key={i} fontWeight="semibold" mt={3} mb={1}>{renderInline(clean)}</Text>;
-            }
-            if (line.trim() === '') return <Box key={i} h={2} />;
-            return <Text key={i} fontSize="sm" lineHeight="tall">{renderInline(line)}</Text>;
-        });
-    };
+    // On open, show the rule-based metrics. An analysis (and its chat) is kept while
+    // the routes stay the same; they're recomputed when routes were added, edited or deleted.
+    useEffect(() => {
+        if (open && (phase === "idle" || preparedRoutesRef.current !== routes) && !busy) prepare();
+        // Ollama may have been opened (or closed) since the last check
+        else if (open && phase === "ready") checkOllama();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [open]);
 
-    const renderInline = (text) => {
-        const parts = text.split(/(\*\*[^*]+\*\*)/g);
-        return parts.map((part, i) => {
-            if (part.startsWith('**') && part.endsWith('**')) {
-                return <Text as="span" key={i} fontWeight="bold">{part.slice(2, -2)}</Text>;
-            }
-            return part;
-        });
-    };
+    // Show the latest message when the chat panel is expanded
+    useEffect(() => {
+        if (chatOpen) chatRef.current?.scrollTo({ top: chatRef.current.scrollHeight });
+    }, [chatOpen]);
+
+    const requirements = metrics ? dataRequirements(metrics) : null;
+    const showHrCta = Boolean(metrics && !metrics.hrMaxReliable && !profile.maxHeartRate);
+    const showSections = phase === "analyzing" || phase === "done";
+    const chatPlaceholder = phase === "error"
+        ? "El chat necesita un análisis completo. Reintenta el análisis para conversar con el coach."
+        : phase === "ready" || phase === "idle"
+            ? "Pide el análisis del coach con “Analizar con IA” y luego conversa con él sobre tus datos."
+            : "Podrás conversar con el coach cuando termine el análisis.";
+    const canChat = phase === "done" && Boolean(requestRef.current) && (Object.keys(sections).length > 0 || Boolean(rawText));
 
     return (
-        <Dialog.Root open={open} onOpenChange={handleOpenChange} size="full" closeOnInteractOutside={false} closeOnEscape={false}>
-            <Dialog.Backdrop />
+        <Dialog.Root open={open} onOpenChange={onOpenChange} size="full" closeOnInteractOutside={false} closeOnEscape={false}>
             <Dialog.Positioner>
                 <Dialog.Content h="100dvh" maxH="100dvh" overflow="hidden" display="flex" flexDir="column">
-                    <Dialog.Header>
-                        <HStack>
-                            <LuBrain />
-                            <Dialog.Title>AI Coach</Dialog.Title>
+                    <Dialog.Header borderBottomWidth="1px" py={3} display="flex" justifyContent="space-between" alignItems="center" gap={3}>
+                        <HStack gap={3}>
+                            <Box p={2} rounded="md" bg="purple.subtle" color="purple.fg"><LuBrain /></Box>
+                            <VStack align="start" gap={0}>
+                                <Dialog.Title>AI Coach</Dialog.Title>
+                                {provider && (
+                                    <HStack gap={1} fontSize="xs" color="fg.subtle">
+                                        <LuCpu />
+                                        <Text truncate maxW={{ base: "40vw", md: "md" }} title={provider.note}>
+                                            {provider.name} · {provider.model}{provider.note && ` (${provider.note})`}
+                                        </Text>
+                                    </HStack>
+                                )}
+                            </VStack>
                         </HStack>
-                        <Dialog.CloseTrigger asChild>
-                            <CloseButton size="sm" disabled={phase === 'loading' || phase === 'analyzing'} />
-                        </Dialog.CloseTrigger>
+                        <HStack gap={2}>
+                            <Button size="xs" variant={view === "profile" ? "subtle" : "ghost"} onClick={() => setView(v => (v === "profile" ? "analysis" : "profile"))} disabled={busy} aria-label="Perfil del deportista">
+                                <LuUserCog /> <Box as="span" display={{ base: "none", sm: "inline" }}>Perfil</Box>
+                            </Button>
+                            <Button size="xs" variant={view === "ollama" ? "subtle" : "ghost"} onClick={() => setView(v => (v === "ollama" ? "analysis" : "ollama"))} disabled={busy} aria-label="Configurar Ollama">
+                                <LuServer /> <Box as="span" display={{ base: "none", sm: "inline" }}>Ollama</Box>
+                            </Button>
+                            <Dialog.CloseTrigger asChild position="static">
+                                {/* Closing doesn't stop an analysis in progress: it's still there when you come back */}
+                                <CloseButton size="sm" />
+                            </Dialog.CloseTrigger>
+                        </HStack>
                     </Dialog.Header>
 
-                    <Dialog.Body pb={6} overflowY="auto" flex="1">
-                        {phase === "loading" && (
-                            <VStack gap={4} py={8} align="stretch">
-                                <HStack justify="center" py={6} color="fg.muted">
-                                    <Spinner size="sm" />
-                                    <Text fontWeight="medium" textAlign="center">
-                                        {isCached ? "Loading model" : "Downloading model (first time only)"}
-                                    </Text>
+                    <Dialog.Body p={0} flex="1" minH={0} display="flex" overflow="hidden">
+                        <Flex direction="column" flex="1" minW={0}>
+                            <Box ref={bodyRef} flex="1" overflowY="auto" px={6} py={5}>
+                                <Box maxW="3xl" mx="auto">
+                                    {view === "profile" ? (
+                                        <CoachProfileForm
+                                            profile={profile}
+                                            onSave={handleSaveProfile}
+                                            onCancel={() => setView("analysis")}
+                                        />
+                                    ) : view === "ollama" ? (
+                                        <OllamaSettingsForm
+                                            settings={ollamaSettings}
+                                            onSave={handleSaveOllama}
+                                            onCancel={() => setView("analysis")}
+                                        />
+                                    ) : (
+                                        <VStack align="stretch" gap={4}>
+                                            {metrics && <RecoveryCard recovery={metrics.recovery} today={metrics.today} last={metrics.last} />}
+                                            {metrics && <MetricsGrid m={metrics} />}
+
+                                            {phase === "ready" && (
+                                                <Card borderColor="purple.muted">
+                                                    <HStack gap={2} mb={1}>
+                                                        <Box color="purple.fg"><LuSparkles /></Box>
+                                                        <Text fontWeight="semibold">Análisis del coach</Text>
+                                                    </HStack>
+                                                    <Text fontSize="sm" color="fg.muted" mb={3}>
+                                                        La IA revisa estas métricas y te explica tu carga, tu recuperación y tu tendencia, con un plan para las
+                                                        próximas 2 semanas. Después puedes conversar con el coach sobre el análisis.
+                                                    </Text>
+                                                    <OllamaNotice
+                                                        settings={ollamaSettings}
+                                                        status={ollamaStatus}
+                                                        onAnalyze={() => runAnalysis()}
+                                                        onBrowser={() => runAnalysis(profile, { browser: true })}
+                                                        onRecheck={() => checkOllama()}
+                                                        onSettings={() => setView("ollama")}
+                                                    />
+                                                </Card>
+                                            )}
+
+                                            {requirements && (
+                                                <RequirementsCard requirements={requirements} showHrCta={showHrCta} onEditProfile={() => setView("profile")} />
+                                            )}
+
+                                            {phase === "loading" && (
+                                                <Card>
+                                                    <HStack gap={2} mb={3} color="fg.muted">
+                                                        <Spinner size="sm" />
+                                                        <Text fontSize="sm" fontWeight="medium">
+                                                            {isCached ? "Cargando el modelo" : "Descargando el modelo (solo la primera vez)"}
+                                                        </Text>
+                                                    </HStack>
+                                                    <Progress.Root value={progress} size="sm">
+                                                        <Progress.Track borderRadius="full">
+                                                            <Progress.Range />
+                                                        </Progress.Track>
+                                                    </Progress.Root>
+                                                    <Text fontSize="xs" color="fg.muted" mt={2}>{progressText}</Text>
+                                                    <Text fontSize="xs" color="fg.subtle" mt={1}>
+                                                        ~2.3 GB, quedan guardados en tu navegador
+                                                    </Text>
+                                                </Card>
+                                            )}
+
+                                            {showSections && (
+                                                <VStack align="stretch" gap={3}>
+                                                    <HStack justify="space-between">
+                                                        <Text fontWeight="semibold">Análisis del coach</Text>
+                                                        {phase === "analyzing" && (
+                                                            <HStack gap={2} fontSize="xs" color="fg.muted">
+                                                                <Spinner size="xs" />
+                                                                <Text>{fixingPlan ? "Ajustando el plan..." : "Analizando..."}</Text>
+                                                            </HStack>
+                                                        )}
+                                                        {phase === "done" && (
+                                                            <Button size="xs" variant="ghost" onClick={() => runAnalysis()} disabled={chatBusy} title="Generar un análisis nuevo (reinicia el chat)">
+                                                                <LuRefreshCw /> Volver a analizar
+                                                            </Button>
+                                                        )}
+                                                    </HStack>
+                                                    {rawText ? (
+                                                        <Card>
+                                                            <Text fontSize="sm" lineHeight="tall" whiteSpace="pre-wrap">{rawText}</Text>
+                                                        </Card>
+                                                    ) : (
+                                                        SECTIONS
+                                                            // When done, hide sections the model left empty
+                                                            .filter(s => phase !== "done" || sections[s.key]?.trim())
+                                                            .map(s => <SectionCard key={s.key} section={s} text={sections[s.key]?.trim()} />)
+                                                    )}
+                                                </VStack>
+                                            )}
+
+                                            {phase === "done" && planFallback && (
+                                                <HStack gap={2} fontSize="xs" color="fg.muted">
+                                                    <LuInfo />
+                                                    <Text>El plan del modelo no sumaba las horas indicadas, así que se muestra el plan calculado por las reglas.</Text>
+                                                </HStack>
+                                            )}
+
+                                            {phase === "done" && planIssues.length > 0 && (
+                                                <HStack align="start" gap={2} p={3} rounded="md" bg="orange.subtle" color="orange.fg" fontSize="xs">
+                                                    <Box mt="2px"><LuTriangleAlert /></Box>
+                                                    <Text>
+                                                        El plan no cuadra con las pautas calculadas ({planIssues.join("; ")}). Usa como referencia
+                                                        semana 1 = {metrics.plan.week1Hours} h, semana 2 = {metrics.plan.week2Hours} h y máximo{" "}
+                                                        {metrics.plan.hardSessionsPerWeek} {metrics.plan.hardSessionsPerWeek === 1 ? "sesión intensa" : "sesiones intensas"} por semana.
+                                                    </Text>
+                                                </HStack>
+                                            )}
+
+                                            {phase === "done" && unverified.length > 0 && (
+                                                <HStack align="start" gap={2} p={3} rounded="md" bg="orange.subtle" color="orange.fg" fontSize="xs">
+                                                    <Box mt="2px"><LuTriangleAlert /></Box>
+                                                    <Text>
+                                                        Estos números no aparecen en tus datos y el modelo podría haberlos inventado:{" "}
+                                                        {unverified.map(u => `${u.value} (${u.section})`).join(", ")}
+                                                    </Text>
+                                                </HStack>
+                                            )}
+
+                                            {phase === "done" && isProfileEmpty(profile) && (
+                                                <HStack gap={2} fontSize="sm" color="fg.muted" wrap="wrap">
+                                                    <Text>Para un plan a tu medida, agrega tu objetivo y disponibilidad.</Text>
+                                                    <Button size="xs" variant="plain" colorPalette="purple" px={0} onClick={() => setView("profile")}>
+                                                        Completar perfil
+                                                    </Button>
+                                                </HStack>
+                                            )}
+
+                                            {canChat && !split && (
+                                                <Box borderTopWidth="1px" pt={5} mt={2}>
+                                                    <CoachChatMessages
+                                                        messages={chat}
+                                                        streaming={chatStreaming}
+                                                        error={chatError}
+                                                        suggestions={suggestedQuestions(metrics, requirements)}
+                                                        onSuggestion={sendChat}
+                                                        disabled={chatBusy}
+                                                    />
+                                                </Box>
+                                            )}
+
+                                            {phase === "error" && (
+                                                <Card borderColor="red.muted" bg="red.subtle">
+                                                    <HStack gap={2} color="red.fg" justify="space-between" wrap="wrap">
+                                                        <HStack gap={2}>
+                                                            <LuTriangleAlert />
+                                                            <Text fontSize="sm">{errorMsg}</Text>
+                                                        </HStack>
+                                                        {metrics && (
+                                                            <Button size="xs" variant="outline" onClick={() => runAnalysis()}>
+                                                                <LuRefreshCw /> Reintentar
+                                                            </Button>
+                                                        )}
+                                                    </HStack>
+                                                </Card>
+                                            )}
+
+                                            {phase === "idle" && (
+                                                <VStack gap={3}>
+                                                    <Skeleton h="120px" w="full" rounded="lg" />
+                                                    <Skeleton h="70px" w="full" rounded="lg" />
+                                                </VStack>
+                                            )}
+                                        </VStack>
+                                    )}
+                                </Box>
+                            </Box>
+
+                            {/* Narrow screens: chat box, or the analyze button, always at hand */}
+                            {view === "analysis" && !split && (canChat || phase === "ready") && (
+                                <Box borderTopWidth="1px" px={6} py={3}>
+                                    <HStack w="full" maxW="3xl" mx="auto" gap={2} align="end">
+                                        {phase === "ready" ? (
+                                            <Button size="sm" colorPalette="purple" ml="auto" onClick={() => runAnalysis()}>
+                                                <LuSparkles /> Analizar con IA
+                                            </Button>
+                                        ) : (
+                                            <Box flex="1">
+                                                <CoachChatComposer onSend={sendChat} onStop={stopChat} busy={chatBusy} />
+                                            </Box>
+                                        )}
+                                    </HStack>
+                                </Box>
+                            )}
+                        </Flex>
+
+                        {split && view === "analysis" && (chatOpen ? (
+                            <Flex as="aside" aria-label="Chat con el coach" direction="column" w={{ lg: "400px", xl: "460px" }} flexShrink={0} borderLeftWidth="1px" bg="bg.subtle" minH={0}>
+                                <HStack justify="space-between" px={5} pt={4} pb={2}>
+                                    <CoachChatHeader />
+                                    <IconButton size="xs" variant="ghost" aria-label="Retraer chat" title="Retraer chat" onClick={toggleChat}>
+                                        <LuPanelRightClose />
+                                    </IconButton>
                                 </HStack>
-                                <Progress.Root value={progress} w="100%">
-                                    <Progress.Track borderRadius="full">
-                                        <Progress.Range />
-                                    </Progress.Track>
-                                </Progress.Root>
-                                <Text fontSize="xs" color="fg.muted" textAlign="center">
-                                    {progressText}
-                                </Text>
-                                <Text fontSize="xs" color="fg.subtle" textAlign="center">
-                                    ~2.3 GB — cached in your browser after this download
+                                <Box ref={chatRef} flex="1" overflowY="auto" px={5} pb={5} pt={2}>
+                                    {canChat ? (
+                                        <CoachChatMessages
+                                            hideHeader
+                                            messages={chat}
+                                            streaming={chatStreaming}
+                                            error={chatError}
+                                            suggestions={suggestedQuestions(metrics, requirements)}
+                                            onSuggestion={sendChat}
+                                            disabled={chatBusy}
+                                        />
+                                    ) : (
+                                        <Text fontSize="sm" color="fg.muted">{chatPlaceholder}</Text>
+                                    )}
+                                </Box>
+                                <Box borderTopWidth="1px" px={4} py={3}>
+                                    <CoachChatComposer
+                                        onSend={sendChat}
+                                        onStop={stopChat}
+                                        busy={chatBusy}
+                                        disabled={!canChat}
+                                        placeholder={canChat ? undefined : "Primero pide el análisis…"}
+                                    />
+                                </Box>
+                            </Flex>
+                        ) : (
+                            <VStack as="aside" aria-label="Chat con el coach (retraído)" w="14" flexShrink={0} borderLeftWidth="1px" bg="bg.subtle" py={3} gap={3}>
+                                <IconButton size="sm" variant="ghost" aria-label="Expandir chat" title="Expandir chat" onClick={toggleChat}>
+                                    <LuPanelRightOpen />
+                                </IconButton>
+                                <Box position="relative" color="fg.muted" cursor="pointer" onClick={toggleChat} title="Expandir chat">
+                                    <LuMessagesSquare />
+                                    {chatBusy ? (
+                                        <Spinner size="xs" position="absolute" top="-2" right="-3" color="purple.fg" />
+                                    ) : chat.length > 0 && (
+                                        <Badge size="xs" colorPalette="purple" variant="solid" rounded="full" position="absolute" top="-2" right="-3">
+                                            {chat.filter(m => m.role === "assistant").length}
+                                        </Badge>
+                                    )}
+                                </Box>
+                                <Text fontSize="xs" color="fg.muted" style={{ writingMode: "vertical-rl" }} cursor="pointer" onClick={toggleChat}>
+                                    Conversa con el coach
                                 </Text>
                             </VStack>
-                        )}
-
-                        {phase === "analyzing" && !analysis && (
-                            <HStack justify="center" py={6} color="fg.muted">
-                                <Spinner size="sm" />
-                                <Text>Analyzing your training data...</Text>
-                            </HStack>
-                        )}
-
-                        {(phase === "analyzing" || phase === "done") && analysis && (
-                            <Box>{renderAnalysis(analysis)}</Box>
-                        )}
-
-                        {phase === "error" && (
-                            <Text color="red.500" py={4}>{errorMsg}</Text>
-                        )}
+                        ))}
                     </Dialog.Body>
-
-                    {(phase === "done" || phase === "error") && (
-                        <Dialog.Footer borderTopWidth="1px" pt={3}>
-                            <Button size="sm" variant="outline" onClick={runAnalysis}>
-                                Re-analyze
-                            </Button>
-                        </Dialog.Footer>
-                    )}
                 </Dialog.Content>
             </Dialog.Positioner>
         </Dialog.Root>

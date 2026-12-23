@@ -1,728 +1,589 @@
 import {
     Button,
     IconButton,
-    FileUpload,
     VStack,
     HStack,
     SimpleGrid,
     Box,
     Text,
-    Table,
-    Link,
     Dialog,
     CloseButton,
     Portal,
     Stat,
-    List,
     InputGroup,
     Input,
     Skeleton,
-    Spacer,
+    NativeSelect,
+    Kbd,
+    useBreakpointValue,
 } from "@chakra-ui/react";
-import { Toaster, toaster } from "./components/ui/toaster"
-import { MenuRoot, MenuTrigger, MenuContent, MenuItem, MenuSeparator } from "./components/ui/menu"
-import { useEffect, useState, useRef } from "react";
-import { HiUpload } from "react-icons/hi";
-import { LuEllipsis, LuMenu, LuChartLine, LuCalendar, LuBrain, LuUpload, LuDownload, LuRefreshCw, LuSparkles } from "react-icons/lu";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isSameMonth } from "date-fns";
+import {
+    LuChartLine, LuCalendar, LuBrain, LuUpload, LuDownload, LuRefreshCw, LuSparkles, LuBike, LuDatabase, LuSearchX,
+    LuArrowDownWideNarrow, LuArrowUpNarrowWide, LuFileUp,
+} from "react-icons/lu";
+import { CiImport } from "react-icons/ci";
+import { IoSearch } from "react-icons/io5";
+import { Toaster, toaster } from "./components/ui/toaster";
+import { MenuRoot, MenuTrigger, MenuContent, MenuItem } from "./components/ui/menu";
+import { ColorModeButton } from "./components/ui/color-mode";
 import { parseFitFile } from "./utils/fitParser";
-import { secondsToHHMM, formatDate, formatDateShort } from "./utils/otherParsers";
-import { MdEdit, MdDelete } from "react-icons/md"
-import { CiExport, CiImport } from "react-icons/ci";
-import { IoSearch, IoShareSocialOutline } from "react-icons/io5";
 import { shareRouteImage } from "./utils/routeImageGenerator";
-import routeStorage from "./utils/routeStorage";
-import RouteDetail from "./components/RouteDetail";
-import TimeBasedAnalysisDialog from "./components/TimeBasedAnalysisDialog";
-import CalendarDialog from "./components/CalendarDialog";
-import AICoachDialog from "./components/AICoachDialog";
-import SyncDialog from "./components/SyncDialog";
-import WrappedDialog from "./components/WrappedDialog";
+import routeStorage, { routeKey } from "./utils/routeStorage";
+import { sortValue, COLUMNS } from "./utils/routeColumns";
+import { fmtNumber, fmtDate, splitDuration } from "./utils/format";
+import RouteList from "./components/RouteList";
+import RouteDetailDialog from "./components/RouteDetailDialog";
 import EditRouteDialog from "./components/EditRouteDialog";
 
-const SortIcon = ({ direction }) => {
-    if (direction === 'asc') {
-        return <span style={{ marginLeft: '8px' }}>▲</span>;
-    }
-    if (direction === 'desc') {
-        return <span style={{ marginLeft: '8px' }}>▼</span>;
-    }
-    return <span style={{ marginLeft: '8px', opacity: 0.3 }}>▲</span>;
-};
+// Feature dialogs pull in heavy code (charts, WebLLM, QR, canvas): load each
+// one the first time it is opened instead of on startup
+const TimeBasedAnalysisDialog = lazy(() => import("./components/TimeBasedAnalysisDialog"));
+const CalendarDialog = lazy(() => import("./components/CalendarDialog"));
+const AICoachDialog = lazy(() => import("./components/AICoachDialog"));
+const SyncDialog = lazy(() => import("./components/SyncDialog"));
+const WrappedDialog = lazy(() => import("./components/WrappedDialog"));
+
+const TOOLS = [
+    { key: "analysis", label: "Analysis", icon: <LuChartLine /> },
+    { key: "calendar", label: "Calendar", icon: <LuCalendar /> },
+    { key: "coach", label: "AI Coach", icon: <LuBrain /> },
+    { key: "wrapped", label: "Wrapped", icon: <LuSparkles /> },
+];
+
+const errorText = (error) => (error instanceof Error ? error.message : String(error));
+
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** Toast summarizing a batch FIT upload. */
+function uploadToast({ added, updated, skipped, empty, failed }) {
+    const parts = [];
+    if (updated) parts.push(`${plural(updated, "existing route")} updated with device data`);
+    if (skipped) parts.push(`${plural(skipped, "route")} already uploaded`);
+    if (empty.length) parts.push(`no GPS data: ${empty.join(", ")}`);
+    if (failed.length) parts.push(`could not read: ${failed.join(", ")}`);
+    const title = added ? `${plural(added, "route")} added` : updated ? "Routes updated" : "No new routes";
+    const type = failed.length && !added && !updated ? "error" : added || updated ? "success" : "warning";
+    return { title, description: parts.join(" · ") || undefined, type, closable: true, duration: 6000 };
+}
+
+const StatCard = ({ label, loading, children, help }) => (
+    <Stat.Root borderWidth="1px" rounded="lg" p={{ base: 3, md: 4 }} bg="bg.panel">
+        <Stat.Label>{label}</Stat.Label>
+        <Skeleton loading={loading} minH="8">
+            <Stat.ValueText alignItems="baseline" fontVariantNumeric="tabular-nums">{children}</Stat.ValueText>
+        </Skeleton>
+        {help && !loading && <Stat.HelpText color="fg.muted" fontSize="xs">{help}</Stat.HelpText>}
+    </Stat.Root>
+);
+
+const EmptyState = ({ icon, title, description, children }) => (
+    <VStack flex="1" justify="center" gap={3} py={12} textAlign="center" borderWidth="1px" borderStyle="dashed" rounded="lg" w="100%">
+        <Box p={3} rounded="full" bg="bg.muted" color="fg.muted" fontSize="2xl">{icon}</Box>
+        <Text fontWeight="semibold" fontSize="lg">{title}</Text>
+        <Text color="fg.muted" maxW="md" px={4}>{description}</Text>
+        {children && <HStack gap={2} mt={2} wrap="wrap" justify="center">{children}</HStack>}
+    </VStack>
+);
 
 const App = () => {
+    const [routes, setRoutes] = useState(null); // null while loading
+    const [uploading, setUploading] = useState(false);
+    const [uploadProgress, setUploadProgress] = useState(null); // { done, total } while reading FIT files
+    const [dragging, setDragging] = useState(false);
+    const dragDepth = useRef(0);
+    const [exporting, setExporting] = useState(false);
+    const [importing, setImporting] = useState(false);
+    const [sharingId, setSharingId] = useState(null);
 
-    // States
-    const [routes, setRoutes] = useState([])
-    const [stats, setStats] = useState()
-    const [fileUploadLoader, setFileUploadLoader] = useState(false)
-    const [routesVersion, setRoutesVersion] = useState(0)
-    const [refresh, setRefresh] = useState(false)
-    const [exportLoader, setExportLoader] = useState(false)
-    const [importLoader, setImportLoader] = useState(false)
-    const [sharingRouteId, setSharingRouteId] = useState(null)
-    const [actionRoute, setActionRoute] = useState(null)
-    const [editOpen, setEditOpen] = useState(false)
-    const [deleteOpen, setDeleteOpen] = useState(false)
+    // Route detail / edit / delete
+    const [detailRoute, setDetailRoute] = useState(null);
+    const [detailOpen, setDetailOpen] = useState(false);
+    const [actionRoute, setActionRoute] = useState(null);
+    const [editOpen, setEditOpen] = useState(false);
+    const [deleteOpen, setDeleteOpen] = useState(false);
+    const [deleting, setDeleting] = useState(false);
 
-    // Dialog open states
-    const [timeAnalysisOpen, setTimeAnalysisOpen] = useState(false)
-    const [calendarOpen, setCalendarOpen] = useState(false)
-    const [aiCoachOpen, setAICoachOpen] = useState(false)
-    const [syncOpen, setSyncOpen] = useState(false)
-    const [wrappedOpen, setWrappedOpen] = useState(false)
+    // Feature dialogs: which is open, and which have been opened (stay mounted for their close animation and state)
+    const [openTool, setOpenTool] = useState(null);
+    const [mountedTools, setMountedTools] = useState(() => new Set());
 
-    // File input refs
-    const fitUploadRef = useRef(null)
-    const jsonUploadRef = useRef(null)
+    const [query, setQuery] = useState("");
+    const [sortConfig, setSortConfig] = useState({ key: "startTime", direction: "desc" });
 
-    // Filters
-    const inputRef = useRef(null)
-    const [routeNameFilter, setRouteNameFilter] = useState('')
+    const fitUploadRef = useRef(null);
+    const jsonUploadRef = useRef(null);
+    const searchRef = useRef(null);
 
-    // Sort
-    const [sortConfig, setSortConfig] = useState({ key: 'startTime', direction: 'desc' });
+    const mobile = useBreakpointValue({ base: true, md: false }, { ssr: false });
 
+    const reloadRoutes = useCallback(async () => {
+        setRoutes(await routeStorage.getAllRoutes());
+    }, []);
+
+    useEffect(() => { reloadRoutes(); }, [reloadRoutes]);
+
+    // "/" focuses the search, like on most sites (not while typing elsewhere)
     useEffect(() => {
-        const getRoutesAndStats = async () => {
-            const routes = await routeStorage.getAllRoutes();
-            const stats = await routeStorage.getStats();
-            setRoutes(routes)
-            setStats(stats)
-        }
-        getRoutesAndStats()
-    }, [fileUploadLoader, routesVersion, refresh, importLoader])
+        const onKey = (e) => {
+            if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+            const t = e.target;
+            if (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName)) return;
+            if (document.querySelector("[role=dialog][data-state=open], [role=alertdialog][data-state=open]")) return;
+            e.preventDefault();
+            searchRef.current?.focus();
+        };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, []);
 
-    const handleSort = (key) => {
-        let direction = 'asc';
+    const allRoutes = useMemo(() => routes ?? [], [routes]);
+    const loading = routes === null;
+    const hasRoutes = allRoutes.length > 0;
 
-        if (sortConfig.key === key && sortConfig.direction === 'asc') {
-            direction = 'desc';
-        }
-        else if (sortConfig.key === key && sortConfig.direction === 'desc') {
-            direction = 'asc';
-        }
+    const stats = useMemo(() => {
+        const now = new Date();
+        const sum = (rs, key) => rs.reduce((a, r) => a + (r.summary[key] || 0), 0);
+        const month = allRoutes.filter(r => isSameMonth(new Date(r.summary.startTime), now));
+        return {
+            count: allRoutes.length,
+            distance: sum(allRoutes, "totalDistance"),
+            seconds: sum(allRoutes, "totalMovingTime"),
+            calories: sum(allRoutes, "totalCalories"),
+            month: { count: month.length, distance: sum(month, "totalDistance"), seconds: sum(month, "totalMovingTime") },
+        };
+    }, [allRoutes]);
 
-        setSortConfig({ key, direction });
+    const visibleRoutes = useMemo(() => {
+        const q = query.trim().toLowerCase();
+        const filtered = q ? allRoutes.filter(r => r.routeName?.toLowerCase().includes(q)) : allRoutes;
+        const dir = sortConfig.direction === "asc" ? 1 : -1;
+        return [...filtered].sort((a, b) => {
+            const av = sortValue(a, sortConfig.key);
+            const bv = sortValue(b, sortConfig.key);
+            // Missing values go last whatever the direction
+            if (av === null || bv === null) return (av === null) - (bv === null);
+            return av < bv ? -dir : av > bv ? dir : 0;
+        });
+    }, [allRoutes, query, sortConfig]);
+
+    const handleSort = useCallback((key) => {
+        setSortConfig(c => ({
+            key,
+            // Text and dates start ascending/newest-first; numbers start with the largest
+            direction: c.key === key ? (c.direction === "asc" ? "desc" : "asc") : key === "routeName" ? "asc" : "desc",
+        }));
+    }, []);
+
+    const openToolDialog = (key) => {
+        setMountedTools(s => (s.has(key) ? s : new Set(s).add(key)));
+        setOpenTool(key);
+    };
+    const toolProps = (key) => ({ open: openTool === key, onOpenChange: ({ open }) => setOpenTool(open ? key : null) });
+
+    // --- Route actions (stable callbacks so list rows can skip re-rendering) ---
+
+    const openRoute = useCallback((route) => {
+        setDetailRoute(route);
+        setDetailOpen(true);
+    }, []);
+
+    const editRoute = useCallback((route) => {
+        setActionRoute(route);
+        setEditOpen(true);
+    }, []);
+
+    const askDeleteRoute = useCallback((route) => {
+        setActionRoute(route);
+        setDeleteOpen(true);
+    }, []);
+
+    const shareRoute = useCallback(async (route) => {
+        setSharingId(route.id);
+        try {
+            const result = await shareRouteImage(route);
+            if (result === "copied") toaster.create({ title: "Image copied to clipboard", type: "success", duration: 2500 });
+        }
+        catch {
+            toaster.create({ title: "Could not share the image", type: "error", duration: 3000 });
+        }
+        finally {
+            setSharingId(null);
+        }
+    }, []);
+
+    const handleDeleteRoute = async () => {
+        if (!actionRoute) return;
+        setDeleting(true);
+        try {
+            await routeStorage.deleteRoute(actionRoute.id);
+            setRoutes(rs => rs.filter(r => r.id !== actionRoute.id));
+            if (detailRoute?.id === actionRoute.id) setDetailOpen(false);
+            setDeleteOpen(false);
+            toaster.create({ title: "Route deleted", type: "success", duration: 3000 });
+        }
+        catch (error) {
+            toaster.create({ title: "Could not delete the route", description: errorText(error), type: "error", closable: true });
+        }
+        finally {
+            setDeleting(false);
+        }
     };
 
-    const handleFitFile = async (files) => {
-        setFileUploadLoader(true)
+    const handleUpdateRoute = async (changes) => {
+        if (!actionRoute) return;
         try {
-            for (const file of files) {
-                const data = await parseFitFile(file)
-                if (data.points.length === 0) {
-                    toaster.create({
-                        title: "Empty file: " + file?.name,
-                        description: "This route does not contains data",
-                        closable: true,
-                        type: 'error',
-                        duration: 10000,
-                    })
-                } else {
-                    const d = new Date(data.summary.startTime);
-                    const defaultName = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
-                    await routeStorage.saveRoute(data, defaultName);
+            await routeStorage.updateRoute(actionRoute.id, changes);
+            const updated = await routeStorage.getRouteById(actionRoute.id);
+            setRoutes(rs => rs.map(r => (r.id === updated.id ? updated : r)));
+            if (detailRoute?.id === updated.id) setDetailRoute(updated);
+            setEditOpen(false);
+            toaster.create({ title: "Route updated", type: "success", duration: 3000 });
+        }
+        catch (error) {
+            toaster.create({ title: "Could not update the route", description: errorText(error), type: "error", closable: true });
+        }
+    };
+
+    // --- Data: upload, export, import ---
+
+    const handleFitFiles = async (files) => {
+        setUploading(true);
+        const result = { added: 0, updated: 0, skipped: 0, empty: [], failed: [] };
+        // Index the routes already in memory, so duplicates are detected without re-reading the database
+        const index = new Map(allRoutes.map(r => [routeKey(r), r]));
+        const list = [...files];
+        try {
+            for (const [i, file] of list.entries()) {
+                setUploadProgress({ done: i, total: list.length });
+                try {
+                    const data = await parseFitFile(file);
+                    if (!data.points.length) {
+                        result.empty.push(file.name);
+                        continue;
+                    }
+                    const status = await routeStorage.saveRouteIfNew(data, fmtDate(data.summary.startTime), index);
+                    result[status]++;
+                }
+                catch (error) {
+                    console.error(file.name, error);
+                    result.failed.push(file.name);
                 }
             }
-        }
-        catch (error) {
-            toaster.create({
-                title: "An error occurred",
-                description: error,
-                closable: true,
-                type: 'error',
-                duration: 10000,
-            })
+            if (result.added || result.updated) await reloadRoutes();
+            toaster.create(uploadToast(result));
         }
         finally {
-            setFileUploadLoader(false)
+            setUploading(false);
+            setUploadProgress(null);
         }
-    }
+    };
 
-    const handleDeleteRoute = async (routeId) => {
-        setRefresh(true)
-        try {
-            await routeStorage.deleteRoute(routeId)
-            setDeleteOpen(false)
-            toaster.create({
-                title: "Route deleted successfully",
-                closable: true,
-                type: 'success',
-                duration: 3000,
-            })
-        }
-        catch (error) {
-            toaster.create({
-                title: "An error occurred",
-                description: error,
-                closable: true,
-                type: 'error',
-                duration: 10000,
-            })
-        }
-        finally {
-            setRefresh(false)
-        }
-    }
+    // --- Drag and drop: .fit files are uploaded, a .json is imported as a backup ---
 
-    const handleUpdateRoute = async (routeId, changes) => {
-        try {
-            await routeStorage.updateRoute(routeId, changes)
-            setEditOpen(false)
-            setRoutesVersion(v => v + 1)
-            toaster.create({
-                title: "Route updated successfully",
-                closable: true,
-                type: 'success',
-                duration: 3000,
-            })
-        }
-        catch (error) {
-            toaster.create({
-                title: "An error occurred",
-                description: String(error),
-                closable: true,
-                type: 'error',
-                duration: 10000,
-            })
-        }
-    }
+    const isFileDrag = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
 
-    const handleShareRoute = async (route) => {
-        setSharingRouteId(route.id)
-        try {
-            const result = await shareRouteImage(route)
-            if (result === 'copied') {
-                toaster.create({ title: 'Image copied to clipboard', type: 'success', duration: 2500 })
-            }
-        } catch {
-            toaster.create({ title: 'Could not copy image', type: 'error', duration: 3000 })
-        } finally {
-            setSharingRouteId(null)
-        }
-    }
+    const dropHandlers = {
+        onDragEnter: (e) => {
+            if (!isFileDrag(e)) return;
+            e.preventDefault();
+            dragDepth.current++;
+            setDragging(true);
+        },
+        onDragOver: (e) => {
+            if (!isFileDrag(e)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = uploading || importing ? "none" : "copy";
+        },
+        onDragLeave: (e) => {
+            if (!isFileDrag(e)) return;
+            dragDepth.current = Math.max(0, dragDepth.current - 1);
+            if (dragDepth.current === 0) setDragging(false);
+        },
+        onDrop: (e) => {
+            if (!isFileDrag(e)) return;
+            e.preventDefault();
+            dragDepth.current = 0;
+            setDragging(false);
+            if (uploading || importing) return;
+            const files = [...e.dataTransfer.files];
+            const fit = files.filter(f => /\.fit$/i.test(f.name));
+            const json = files.find(f => /\.json$/i.test(f.name));
+            if (fit.length) handleFitFiles(fit);
+            else if (json) handleImportRoutes(json);
+            else toaster.create({ title: "Unsupported file", description: "Drop .fit files or a .json backup.", type: "warning", duration: 4000 });
+        },
+    };
 
     const handleExportRoutes = async () => {
-        setExportLoader(true)
+        setExporting(true);
         try {
-            await routeStorage.exportAllRoutes()
+            await routeStorage.exportAllRoutes();
         }
         catch (error) {
-            toaster.create({
-                title: "An error occurred",
-                description: error,
-                closable: true,
-                type: 'error',
-                duration: 10000,
-            })
+            toaster.create({ title: "Could not export routes", description: errorText(error), type: "error", closable: true });
         }
         finally {
-            setExportLoader(false)
+            setExporting(false);
         }
-    }
+    };
 
     const handleImportRoutes = async (file) => {
-        setImportLoader(true)
+        setImporting(true);
         try {
-            const totalRoutesAdded = await routeStorage.importRoutes(file)
-            if (totalRoutesAdded > 0) {
-                toaster.create({
-                    title: `${totalRoutesAdded} routes have been added`,
-                    closable: true,
-                    type: 'success',
-                    duration: 5000,
-                })
-            }
-            else if (totalRoutesAdded === 0) {
-                toaster.create({
-                    title: "No routes have been added",
-                    closable: true,
-                    type: 'warning',
-                    duration: 5000,
-                })
-            }
+            const added = await routeStorage.importRoutes(file);
+            if (added > 0) await reloadRoutes();
+            toaster.create(added > 0
+                ? { title: `${plural(added, "route")} imported`, type: "success", duration: 5000 }
+                : { title: "No new routes", description: "Every route in the file was already here.", type: "warning", duration: 5000 });
         }
         catch (error) {
-            toaster.create({
-                title: "An error occurred",
-                description: error,
-                closable: true,
-                type: 'error',
-                duration: 10000,
-            })
+            toaster.create({ title: "Could not import the file", description: errorText(error), type: "error", closable: true });
         }
         finally {
-            setImportLoader(false)
+            setImporting(false);
         }
-    }
+    };
 
-    const filteredRoutes = routes.filter((route) => {
-        return (
-            (routeNameFilter.trim() === '' || route.routeName.toLowerCase().includes(routeNameFilter.toLocaleLowerCase()))
-        )
-    }).sort((a, b) => {
-        let aVal = a.summary[sortConfig.key] ?? -1;
-        let bVal = b.summary[sortConfig.key] ?? -1;
-
-        // Normalize Date objects (or date strings) to numeric timestamps for reliable comparison
-        if (sortConfig.key === 'startTime') {
-            aVal = aVal ? new Date(aVal).getTime() : 0;
-            bVal = bVal ? new Date(bVal).getTime() : 0;
-        }
-
-        if (aVal < bVal) {
-            return sortConfig.direction === 'asc' ? -1 : 1;
-        }
-        if (aVal > bVal) {
-            return sortConfig.direction === 'asc' ? 1 : -1;
-        }
-        return 0;
-    });
+    const movingTime = splitDuration(stats.seconds);
+    const monthTime = splitDuration(stats.month.seconds);
 
     return (
-        <VStack p={{ base: 3, md: 8 }} gap={5} h="100dvh" overflow="hidden">
-
-            {/* Stats */}
-            <SimpleGrid columns={{ base: 2, md: 4 }} gap={3} w="100%">
-                <Stat.Root borderWidth="1px" rounded="md" p={3}>
-                    <Stat.Label>Total routes</Stat.Label>
-                    <Stat.ValueText>
-                        <Skeleton loading={!stats}>{stats?.totalRoutes ?? 0}</Skeleton>
-                    </Stat.ValueText>
-                </Stat.Root>
-                <Stat.Root borderWidth="1px" rounded="md" p={3}>
-                    <Stat.Label>Total distance</Stat.Label>
-                    <Stat.ValueText alignItems="baseline">
-                        <Skeleton loading={!stats}>
-                            {Math.round((stats?.totalDistance ?? 0) * 100) / 100} <Stat.ValueUnit>km</Stat.ValueUnit>
-                        </Skeleton>
-                    </Stat.ValueText>
-                </Stat.Root>
-                <Stat.Root borderWidth="1px" rounded="md" p={3}>
-                    <Stat.Label>Total moving time</Stat.Label>
-                    <Stat.ValueText alignItems="baseline">
-                        <Skeleton loading={!stats}>
-                            {secondsToHHMM(stats?.totalMovingTime ?? 0).split(':')[0]}<Stat.ValueUnit>hr</Stat.ValueUnit>
-                            {secondsToHHMM(stats?.totalMovingTime ?? 0).split(':')[1]}<Stat.ValueUnit>min</Stat.ValueUnit>
-                        </Skeleton>
-                    </Stat.ValueText>
-                </Stat.Root>
-                <Stat.Root borderWidth="1px" rounded="md" p={3}>
-                    <Stat.Label>Total calories</Stat.Label>
-                    <Stat.ValueText alignItems="baseline">
-                        <Skeleton loading={!stats}>
-                            {stats?.totalCalories ?? 0}<Stat.ValueUnit>kcal</Stat.ValueUnit>
-                        </Skeleton>
-                    </Stat.ValueText>
-                </Stat.Root>
-            </SimpleGrid>
-
-            {/* Toolbar */}
-            <HStack gap={2} w="100%">
-                <InputGroup
-                    startElement={<IoSearch />}
-                    endElement={routeNameFilter ? (
-                        <CloseButton
-                            size="xs"
-                            onClick={() => {
-                                setRouteNameFilter('')
-                                inputRef.current?.focus()
-                            }}
-                            me="-2"
-                        />
-                    ) : undefined}
-                    flex={{ base: 1, md: 'initial' }}
-                    w={{ base: 'auto', md: '320px' }}
+        <VStack h="100dvh" overflow="hidden" gap={0} align="stretch" position="relative" {...dropHandlers}>
+            {dragging && (
+                <VStack
+                    position="absolute"
+                    inset={3}
+                    zIndex="overlay"
+                    justify="center"
+                    gap={2}
+                    rounded="xl"
+                    borderWidth="2px"
+                    borderStyle="dashed"
+                    borderColor="teal.solid"
+                    bg="bg/90"
+                    backdropFilter="blur(2px)"
+                    pointerEvents="none"
                 >
-                    <Input
-                        ref={inputRef}
-                        disabled={routes.length === 0}
-                        placeholder="Search by route name"
-                        size={'sm'}
-                        value={routeNameFilter}
-                        onChange={(e) => setRouteNameFilter(e.target.value)}
-                    />
-                </InputGroup>
+                    <Box fontSize="3xl" color="teal.fg"><LuFileUp /></Box>
+                    <Text fontWeight="semibold" fontSize="lg">Drop to add your rides</Text>
+                    <Text color="fg.muted" fontSize="sm">.fit files from your device, or a .json backup</Text>
+                </VStack>
+            )}
+            {/* Hidden file inputs, triggered from the header */}
+            {/* The value is cleared after each pick, so choosing the same file again still works */}
+            <input
+                ref={fitUploadRef}
+                type="file"
+                accept=".fit"
+                multiple
+                hidden
+                onChange={(e) => {
+                    const files = [...e.target.files];
+                    e.target.value = "";
+                    if (files.length) handleFitFiles(files);
+                }}
+            />
+            <input
+                ref={jsonUploadRef}
+                type="file"
+                accept=".json"
+                hidden
+                onChange={(e) => {
+                    const file = e.target.files[0];
+                    e.target.value = "";
+                    if (file) handleImportRoutes(file);
+                }}
+            />
 
-                <Spacer display={{ base: 'none', md: 'block' }} />
-
-                {/* Hidden file inputs triggered from menu */}
-                <FileUpload.Root onFileAccept={(e) => handleFitFile(e.files)} accept={[".fit"]} maxFiles={100} display="none">
-                    <FileUpload.HiddenInput ref={fitUploadRef} />
-                </FileUpload.Root>
-                <FileUpload.Root onFileAccept={(e) => handleImportRoutes(e.files[0])} accept={[".json"]} maxFiles={1} display="none">
-                    <FileUpload.HiddenInput ref={jsonUploadRef} />
-                </FileUpload.Root>
-
-                {/* Mobile: hamburger menu */}
-                <MenuRoot>
-                    <MenuTrigger asChild>
-                        <IconButton display={{ base: 'flex', md: 'none' }} variant="outline" size="sm" aria-label="Actions">
-                            <LuMenu />
-                        </IconButton>
-                    </MenuTrigger>
-                    <MenuContent>
-                        <MenuItem value="time-analysis" disabled={routes.length === 0} onClick={() => setTimeAnalysisOpen(true)}>
-                            <LuChartLine /> Time Based Analysis
-                        </MenuItem>
-                        <MenuItem value="calendar" disabled={routes.length === 0} onClick={() => setCalendarOpen(true)}>
-                            <LuCalendar /> Calendar
-                        </MenuItem>
-                        <MenuItem value="wrapped" disabled={routes.length === 0} onClick={() => setWrappedOpen(true)}>
-                            <LuSparkles /> Wrapped
-                        </MenuItem>
-                        <MenuSeparator />
-                        <MenuItem value="upload" onClick={() => fitUploadRef.current?.click()}>
-                            <LuUpload /> Upload route
-                        </MenuItem>
-                        <MenuItem value="export" disabled={routes.length === 0 || exportLoader} onClick={handleExportRoutes}>
-                            <LuDownload /> Export routes
-                        </MenuItem>
-                        <MenuItem value="import" onClick={() => jsonUploadRef.current?.click()}>
-                            <CiImport /> Import routes
-                        </MenuItem>
-                        <MenuItem value="sync" onClick={() => setSyncOpen(true)}>
-                            <LuRefreshCw /> Sync between devices
-                        </MenuItem>
-                    </MenuContent>
-                </MenuRoot>
-
-                {/* Desktop: inline buttons */}
-                <HStack display={{ base: 'none', md: 'flex' }} gap={2}>
-                    <Button disabled={routes.length === 0} variant="outline" size="sm" onClick={() => setTimeAnalysisOpen(true)}>
-                        <LuChartLine /> Time Based Analysis
-                    </Button>
-                    <Button disabled={routes.length === 0} variant="outline" size="sm" onClick={() => setCalendarOpen(true)}>
-                        <LuCalendar /> Calendar
-                    </Button>
-                    <Button disabled={routes.length === 0} variant="outline" size="sm" onClick={() => setAICoachOpen(true)}>
-                        <LuBrain /> AI Coach
-                    </Button>
-                    <Button disabled={routes.length === 0} variant="outline" size="sm" onClick={() => setWrappedOpen(true)}>
-                        <LuSparkles /> Wrapped
-                    </Button>
-                    <Button loading={fileUploadLoader} variant="outline" size="sm" onClick={() => fitUploadRef.current?.click()}>
-                        <LuUpload /> Upload route
-                    </Button>
-                    <Button loading={exportLoader} disabled={routes.length === 0} variant="outline" size="sm" onClick={handleExportRoutes}>
-                        <LuDownload /> Export routes
-                    </Button>
-                    <Button loading={importLoader} variant="outline" size="sm" onClick={() => jsonUploadRef.current?.click()}>
-                        <CiImport /> Import routes
-                    </Button>
-                    <Button variant="outline" size="sm" onClick={() => setSyncOpen(true)}>
-                        <LuRefreshCw /> Sync
+            {/* Header */}
+            <HStack as="header" justify="space-between" px={{ base: 3, md: 8 }} py={3} borderBottomWidth="1px" gap={3}>
+                <HStack gap={2} minW={0}>
+                    <Box p={1.5} rounded="md" bg="teal.solid" color="teal.contrast"><LuBike /></Box>
+                    <Text as="h1" fontWeight="bold" fontSize={{ base: "md", md: "lg" }} truncate>My Bike Routes</Text>
+                </HStack>
+                <HStack gap={1}>
+                    <ColorModeButton />
+                    <MenuRoot positioning={{ placement: "bottom-end" }}>
+                        <MenuTrigger asChild>
+                            <Button size="sm" variant="ghost" loading={exporting || importing} aria-label="Data">
+                                <LuDatabase /> <Box as="span" display={{ base: "none", sm: "inline" }}>Data</Box>
+                            </Button>
+                        </MenuTrigger>
+                        <MenuContent>
+                            <MenuItem value="export" disabled={!hasRoutes} onClick={handleExportRoutes}>
+                                <LuDownload /> Export backup (.json)
+                            </MenuItem>
+                            <MenuItem value="import" onClick={() => jsonUploadRef.current?.click()}>
+                                <CiImport /> Import backup
+                            </MenuItem>
+                            <MenuItem value="sync" onClick={() => openToolDialog("sync")}>
+                                <LuRefreshCw /> Sync with another device
+                            </MenuItem>
+                        </MenuContent>
+                    </MenuRoot>
+                    <Button size="sm" colorPalette="teal" loading={uploading} loadingText={uploadProgress?.total > 1 ? `Reading ${uploadProgress.done + 1}/${uploadProgress.total}` : "Uploading"} onClick={() => fitUploadRef.current?.click()}>
+                        <LuUpload /> <Box as="span" display={{ base: "none", sm: "inline" }}>Upload FIT</Box>
                     </Button>
                 </HStack>
             </HStack>
 
-            {/* Dialogs controlled from menu */}
-            <TimeBasedAnalysisDialog
-                fileUploadLoader={fileUploadLoader}
-                importLoader={importLoader}
-                open={timeAnalysisOpen}
-                onOpenChange={({ open }) => setTimeAnalysisOpen(open)}
-            />
-            <CalendarDialog
-                fileUploadLoader={fileUploadLoader}
-                importLoader={importLoader}
-                open={calendarOpen}
-                onOpenChange={({ open }) => setCalendarOpen(open)}
-            />
-            <AICoachDialog
-                open={aiCoachOpen}
-                onOpenChange={({ open }) => setAICoachOpen(open)}
-            />
-            <WrappedDialog
-                routes={routes}
-                open={wrappedOpen}
-                onOpenChange={({ open }) => setWrappedOpen(open)}
-            />
-            <SyncDialog
-                open={syncOpen}
-                onClose={() => setSyncOpen(false)}
-                onSyncDone={() => setRefresh(r => !r)}
-            />
+            <VStack flex="1" minH="0" gap={4} px={{ base: 3, md: 8 }} pt={{ base: 3, md: 5 }} pb={{ base: 0, md: 6 }} align="stretch">
+                {/* Totals */}
+                <SimpleGrid columns={{ base: 2, md: 4 }} gap={{ base: 2, md: 3 }}>
+                    <StatCard label="Routes" loading={loading} help={stats.month.count ? `${stats.month.count} this month` : undefined}>
+                        {fmtNumber(stats.count)}
+                    </StatCard>
+                    <StatCard label="Distance" loading={loading} help={stats.month.distance ? `${fmtNumber(stats.month.distance)} km this month` : undefined}>
+                        {fmtNumber(stats.distance)} <Stat.ValueUnit>km</Stat.ValueUnit>
+                    </StatCard>
+                    <StatCard label="Moving time" loading={loading} help={stats.month.seconds ? `${monthTime.hours} h ${monthTime.minutes} min this month` : undefined}>
+                        {fmtNumber(movingTime.hours)}<Stat.ValueUnit>h</Stat.ValueUnit> {movingTime.minutes}<Stat.ValueUnit>min</Stat.ValueUnit>
+                    </StatCard>
+                    <StatCard label="Calories" loading={loading}>
+                        {fmtNumber(stats.calories)} <Stat.ValueUnit>kcal</Stat.ValueUnit>
+                    </StatCard>
+                </SimpleGrid>
 
-            {/* Mobile cards */}
-            <VStack display={{ base: 'flex', md: 'none' }} gap={2} w="100%" overflowY="auto" flex="1" minH="0">
-                {filteredRoutes.map((route) => (
-                    <Box key={route.id} w="100%" borderWidth="1px" rounded="md" p={3}>
-                        <HStack justify="space-between" align="flex-start">
-                            <VStack align="flex-start" gap={1} flex={1} minW={0}>
-                                <Dialog.Root size="full">
-                                    <Dialog.Trigger asChild>
-                                        <Link colorPalette="teal" fontWeight="semibold" fontSize="sm">
-                                            {route.routeName}
-                                        </Link>
-                                    </Dialog.Trigger>
-                                    <Dialog.Backdrop />
-                                    <Portal>
-                                        <Dialog.Positioner>
-                                            <Dialog.Content display="flex" flexDirection="column" h="100dvh">
-                                                <Dialog.Header>
-                                                    <Dialog.Title>
-                                                        {route.routeName}: {formatDate(new Date(route.summary.startTime.toString()))}
-                                                    </Dialog.Title>
-                                                </Dialog.Header>
-                                                <Dialog.Body p={0} flex="1" minH="0" overflow="auto">
-                                                    <RouteDetail route={route} />
-                                                </Dialog.Body>
-                                                <Dialog.CloseTrigger asChild>
-                                                    <CloseButton size="lg" />
-                                                </Dialog.CloseTrigger>
-                                            </Dialog.Content>
-                                        </Dialog.Positioner>
-                                    </Portal>
-                                </Dialog.Root>
-                                <Text fontSize="xs" color="gray.400">
-                                    {formatDateShort(new Date(route.summary.startTime.toString()))}
-                                </Text>
-                                <HStack gap={3} flexWrap="wrap">
-                                    <Text fontSize="sm"><Text as="span" fontWeight="bold">{Math.round(route.summary.totalDistance * 100) / 100}</Text> km</Text>
-                                    <Text fontSize="sm"><Text as="span" fontWeight="bold">{secondsToHHMM(route.summary.totalMovingTime)}</Text> h</Text>
-                                    {route.summary.avgSpeed > 0 && <Text fontSize="sm"><Text as="span" fontWeight="bold">{Math.round(route.summary.avgSpeed * 10) / 10}</Text> km/h</Text>}
-                                    {route.summary.totalCalories > 0 && <Text fontSize="sm"><Text as="span" fontWeight="bold">{Math.round(route.summary.totalCalories)}</Text> kcal</Text>}
-                                    {route.summary.totalAscent > 0 && <Text fontSize="sm"><Text as="span" fontWeight="bold">{Math.round(route.summary.totalAscent)}</Text> m ↑</Text>}
-                                    {route.summary.avgHeartRate > 0 && <Text fontSize="sm"><Text as="span" fontWeight="bold">{route.summary.avgHeartRate}</Text> bpm</Text>}
-                                </HStack>
-                            </VStack>
-                            <MenuRoot>
-                                <MenuTrigger asChild>
-                                    <IconButton size="xs" variant="ghost" loading={sharingRouteId === route.id}>
-                                        <LuEllipsis />
-                                    </IconButton>
-                                </MenuTrigger>
-                                <MenuContent>
-                                    <MenuItem value="share" onClick={() => handleShareRoute(route)}>
-                                        <IoShareSocialOutline /> Share
-                                    </MenuItem>
-                                    <MenuItem value="edit" onClick={() => { setActionRoute(route); setEditOpen(true); }}>
-                                        <MdEdit /> Edit
-                                    </MenuItem>
-                                    <MenuSeparator />
-                                    <MenuItem value="delete" color="red.400" onClick={() => { setActionRoute(route); setDeleteOpen(true); }}>
-                                        <MdDelete /> Delete
-                                    </MenuItem>
-                                </MenuContent>
-                            </MenuRoot>
+                {/* Search + tools */}
+                <Box display="flex" flexDirection={{ base: "column", md: "row" }} gap={2} alignItems={{ md: "center" }}>
+                    <InputGroup
+                        flex={{ md: "0 1 320px" }}
+                        startElement={<IoSearch />}
+                        endElement={query ? (
+                            <CloseButton size="xs" me="-2" aria-label="Clear search" onClick={() => { setQuery(""); searchRef.current?.focus(); }} />
+                        ) : mobile ? undefined : <Kbd size="sm">/</Kbd>}
+                    >
+                        <Input
+                            ref={searchRef}
+                            size="sm"
+                            placeholder="Search routes"
+                            disabled={!hasRoutes}
+                            value={query}
+                            onChange={(e) => setQuery(e.target.value)}
+                            onKeyDown={(e) => { if (e.key === "Escape" && query) { e.preventDefault(); setQuery(""); } }}
+                        />
+                    </InputGroup>
+                    {/* Cards have no column headers: sort from here on mobile */}
+                    {mobile && hasRoutes && (
+                        <HStack gap={2}>
+                            <NativeSelect.Root size="sm" flex="1">
+                                <NativeSelect.Field
+                                    aria-label="Sort routes by"
+                                    value={sortConfig.key}
+                                    onChange={(e) => setSortConfig(c => ({ ...c, key: e.target.value }))}
+                                >
+                                    {COLUMNS.map(col => <option key={col.key} value={col.key}>Sort by {(col.sortLabel ?? col.label).toLowerCase()}</option>)}
+                                </NativeSelect.Field>
+                                <NativeSelect.Indicator />
+                            </NativeSelect.Root>
+                            <IconButton
+                                size="sm"
+                                variant="outline"
+                                aria-label={sortConfig.direction === "asc" ? "Ascending: switch to descending" : "Descending: switch to ascending"}
+                                onClick={() => setSortConfig(c => ({ ...c, direction: c.direction === "asc" ? "desc" : "asc" }))}
+                            >
+                                {sortConfig.direction === "asc" ? <LuArrowUpNarrowWide /> : <LuArrowDownWideNarrow />}
+                            </IconButton>
                         </HStack>
-                    </Box>
-                ))}
+                    )}
+                    <HStack gap={2} ms={{ md: "auto" }} overflowX="auto" flexShrink={0} pb={{ base: 1, md: 0 }}>
+                        {TOOLS.map(({ key, label, icon }) => (
+                            <Button key={key} size="sm" variant="outline" flexShrink={0} disabled={!hasRoutes} onClick={() => openToolDialog(key)}>
+                                {icon} {label}
+                            </Button>
+                        ))}
+                    </HStack>
+                </Box>
+
+                {/* Routes */}
+                {loading ? (
+                    <VStack gap={2} align="stretch">
+                        {Array.from({ length: 6 }, (_, i) => <Skeleton key={i} h={mobile ? "84px" : "36px"} rounded="md" />)}
+                    </VStack>
+                ) : !hasRoutes ? (
+                    <EmptyState
+                        icon={<LuBike />}
+                        title="No routes yet"
+                        description="Upload or drag here the .fit files from your bike computer or watch, or import a backup. Everything stays in this browser."
+                    >
+                        <Button colorPalette="teal" loading={uploading} onClick={() => fitUploadRef.current?.click()}><LuUpload /> Upload FIT files</Button>
+                        <Button variant="outline" loading={importing} onClick={() => jsonUploadRef.current?.click()}><CiImport /> Import backup</Button>
+                    </EmptyState>
+                ) : visibleRoutes.length === 0 ? (
+                    <EmptyState icon={<LuSearchX />} title="No matching routes" description={`Nothing matches "${query}".`}>
+                        <Button variant="outline" size="sm" onClick={() => setQuery("")}>Clear search</Button>
+                    </EmptyState>
+                ) : (
+                    <RouteList
+                        mobile={mobile}
+                        routes={visibleRoutes}
+                        sortConfig={sortConfig}
+                        onSort={handleSort}
+                        sharingId={sharingId}
+                        onOpen={openRoute}
+                        onShare={shareRoute}
+                        onEdit={editRoute}
+                        onDelete={askDeleteRoute}
+                    />
+                )}
             </VStack>
 
-            {/* Table (desktop only) */}
-            <Table.ScrollArea display={{ base: 'none', md: 'block' }} flex="1" minH="0" w="100%">
-                <Table.Root size="sm" striped showColumnBorder stickyHeader>
-                    <Table.Header>
-                        <Table.Row>
-                            <Table.ColumnHeader>Route name</Table.ColumnHeader>
-                            <Table.ColumnHeader
-                                cursor="pointer"
-                                userSelect='none'
-                                _hover={{ bg: 'gray.800' }}
-                                onClick={() => handleSort('startTime')}
-                            >
-                                Date
-                                <SortIcon direction={sortConfig.key === 'startTime' ? sortConfig.direction : null} />
-                            </Table.ColumnHeader>
-                            <Table.ColumnHeader
-                                display={{ base: 'none', md: 'table-cell' }}
-                                cursor="pointer"
-                                userSelect='none'
-                                _hover={{ bg: 'gray.800' }}
-                                onClick={() => handleSort('avgSpeed')}
-                            >
-                                Avg Speed [km/h]
-                                <SortIcon direction={sortConfig.key === 'avgSpeed' ? sortConfig.direction : null} />
-                            </Table.ColumnHeader>
-                            <Table.ColumnHeader
-                                display={{ base: 'none', md: 'table-cell' }}
-                                cursor="pointer"
-                                userSelect='none'
-                                _hover={{ bg: 'gray.800' }}
-                                onClick={() => handleSort('maxSpeed')}
-                            >
-                                Max Speed [km/h]
-                                <SortIcon direction={sortConfig.key === 'maxSpeed' ? sortConfig.direction : null} />
-                            </Table.ColumnHeader>
-                            <Table.ColumnHeader
-                                display={{ base: 'none', md: 'table-cell' }}
-                                cursor="pointer"
-                                userSelect='none'
-                                _hover={{ bg: 'gray.800' }}
-                                onClick={() => handleSort('totalCalories')}
-                            >
-                                Calories [kcal]
-                                <SortIcon direction={sortConfig.key === 'totalCalories' ? sortConfig.direction : null} />
-                            </Table.ColumnHeader>
-                            <Table.ColumnHeader
-                                display={{ base: 'none', md: 'table-cell' }}
-                                cursor="pointer"
-                                userSelect='none'
-                                _hover={{ bg: 'gray.800' }}
-                                onClick={() => handleSort('totalAscent')}
-                            >
-                                Ascent [m]
-                                <SortIcon direction={sortConfig.key === 'totalAscent' ? sortConfig.direction : null} />
-                            </Table.ColumnHeader>
-                            <Table.ColumnHeader
-                                display={{ base: 'none', md: 'table-cell' }}
-                                cursor="pointer"
-                                userSelect='none'
-                                _hover={{ bg: 'gray.800' }}
-                                onClick={() => handleSort('avgHeartRate')}
-                            >
-                                Avg HR [bpm]
-                                <SortIcon direction={sortConfig.key === 'avgHeartRate' ? sortConfig.direction : null} />
-                            </Table.ColumnHeader>
-                            <Table.ColumnHeader
-                                cursor="pointer"
-                                userSelect='none'
-                                _hover={{ bg: 'gray.800' }}
-                                onClick={() => handleSort('totalDistance')}
-                            >
-                                Distance [km]
-                                <SortIcon direction={sortConfig.key === 'totalDistance' ? sortConfig.direction : null} />
-                            </Table.ColumnHeader>
-                            <Table.ColumnHeader
-                                display={{ base: 'none', md: 'table-cell' }}
-                                cursor="pointer"
-                                userSelect='none'
-                                _hover={{ bg: 'gray.800' }}
-                                onClick={() => handleSort('totalMovingTime')}
-                            >
-                                Moving Time
-                                <SortIcon direction={sortConfig.key === 'totalMovingTime' ? sortConfig.direction : null} />
-                            </Table.ColumnHeader>
-                            <Table.ColumnHeader
-                                display={{ base: 'none', md: 'table-cell' }}
-                                cursor="pointer"
-                                userSelect='none'
-                                _hover={{ bg: 'gray.800' }}
-                                onClick={() => handleSort('totalTime')}
-                            >
-                                Total Time
-                                <SortIcon direction={sortConfig.key === 'totalTime' ? sortConfig.direction : null} />
-                            </Table.ColumnHeader>
-                            <Table.ColumnHeader width="1px" whiteSpace="nowrap">Actions</Table.ColumnHeader>
-                        </Table.Row>
-                    </Table.Header>
-                    <Table.Body>
-                        {
-                            filteredRoutes.map((route) => (
-                                <Table.Row key={route.id}>
-                                    <Table.Cell>
-                                        <Dialog.Root size="full">
-                                            <Dialog.Trigger asChild>
-                                                <Link colorPalette="teal">
-                                                    {route.routeName}
-                                                </Link>
-                                            </Dialog.Trigger>
-                                            <Dialog.Backdrop />
-                                            <Portal>
-                                                <Dialog.Positioner>
-                                                    <Dialog.Content display="flex" flexDirection="column" h="100dvh">
-                                                        <Dialog.Header>
-                                                            <Dialog.Title>
-                                                                {route.routeName}: {formatDate(new Date(route.summary.startTime.toString()))}
-                                                            </Dialog.Title>
-                                                        </Dialog.Header>
-                                                        <Dialog.Body flex="1" minH="0" overflow="auto">
-                                                            <RouteDetail route={route} />
-                                                        </Dialog.Body>
-                                                        <Dialog.CloseTrigger asChild>
-                                                            <CloseButton size="lg" />
-                                                        </Dialog.CloseTrigger>
-                                                    </Dialog.Content>
-                                                </Dialog.Positioner>
-                                            </Portal>
-                                        </Dialog.Root>
-                                    </Table.Cell>
-                                    <Table.Cell>{formatDate(new Date(route.summary.startTime.toString()))}</Table.Cell>
-                                    <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{Math.round(route.summary.avgSpeed * 100) / 100}</Table.Cell>
-                                    <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{Math.round(route.summary.maxSpeed * 100) / 100}</Table.Cell>
-                                    <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{Math.round(route.summary.totalCalories * 100) / 100}</Table.Cell>
-                                    <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{route.summary.totalAscent > 0 ? Math.round(route.summary.totalAscent) : '–'}</Table.Cell>
-                                    <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{route.summary.avgHeartRate > 0 ? route.summary.avgHeartRate : '–'}</Table.Cell>
-                                    <Table.Cell>{Math.round(route.summary.totalDistance * 100) / 100}</Table.Cell>
-                                    <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{secondsToHHMM(route.summary.totalMovingTime)}</Table.Cell>
-                                    <Table.Cell display={{ base: 'none', md: 'table-cell' }}>{secondsToHHMM(route.summary.totalTime)}</Table.Cell>
-                                    <Table.Cell width="1px">
-                                        <MenuRoot>
-                                            <MenuTrigger asChild>
-                                                <IconButton
-                                                    size="xs"
-                                                    variant="ghost"
-                                                    loading={sharingRouteId === route.id}
-                                                >
-                                                    <LuEllipsis />
-                                                </IconButton>
-                                            </MenuTrigger>
-                                            <MenuContent>
-                                                <MenuItem
-                                                    value="share"
-                                                    onClick={() => handleShareRoute(route)}
-                                                >
-                                                    <IoShareSocialOutline /> Share
-                                                </MenuItem>
-                                                <MenuItem
-                                                    value="edit"
-                                                    onClick={() => { setActionRoute(route); setEditOpen(true); }}
-                                                >
-                                                    <MdEdit /> Edit
-                                                </MenuItem>
-                                                <MenuSeparator />
-                                                <MenuItem
-                                                    value="delete"
-                                                    color="red.400"
-                                                    onClick={() => { setActionRoute(route); setDeleteOpen(true); }}
-                                                >
-                                                    <MdDelete /> Delete
-                                                </MenuItem>
-                                            </MenuContent>
-                                        </MenuRoot>
-                                    </Table.Cell>
-                                </Table.Row>
-                            ))
-                        }
-                    </Table.Body>
-                </Table.Root>
-            </Table.ScrollArea>
+            <RouteDetailDialog
+                route={detailRoute}
+                open={detailOpen}
+                onClose={() => setDetailOpen(false)}
+                onShare={shareRoute}
+                onEdit={editRoute}
+                sharing={sharingId === detailRoute?.id}
+            />
 
-            {/* Edit dialog */}
+            {/* One Suspense per dialog: a shared one would hide (and re-run the effects of) the
+                dialogs already open while another one's code loads */}
+            {mountedTools.has("analysis") && (
+                <Suspense fallback={null}><TimeBasedAnalysisDialog routes={allRoutes} {...toolProps("analysis")} /></Suspense>
+            )}
+            {mountedTools.has("calendar") && (
+                <Suspense fallback={null}><CalendarDialog routes={allRoutes} onOpenRoute={openRoute} {...toolProps("calendar")} /></Suspense>
+            )}
+            {mountedTools.has("coach") && (
+                <Suspense fallback={null}><AICoachDialog routes={allRoutes} {...toolProps("coach")} /></Suspense>
+            )}
+            {mountedTools.has("wrapped") && (
+                <Suspense fallback={null}><WrappedDialog routes={allRoutes} {...toolProps("wrapped")} /></Suspense>
+            )}
+            {mountedTools.has("sync") && (
+                <Suspense fallback={null}>
+                    <SyncDialog open={openTool === "sync"} onClose={() => setOpenTool(null)} onSyncDone={reloadRoutes} />
+                </Suspense>
+            )}
+
             <EditRouteDialog
                 route={actionRoute}
                 open={editOpen}
                 onOpenChange={({ open }) => setEditOpen(open)}
-                onSave={(changes) => handleUpdateRoute(actionRoute?.id, changes)}
+                onSave={handleUpdateRoute}
             />
 
-            {/* Delete dialog */}
-            <Dialog.Root
-                placement="center"
-                open={deleteOpen}
-                onOpenChange={({ open }) => setDeleteOpen(open)}
-            >
-                <Dialog.Backdrop />
+            <Dialog.Root role="alertdialog" placement="center" open={deleteOpen} onOpenChange={({ open }) => setDeleteOpen(open)}>
                 <Portal>
+                    <Dialog.Backdrop />
                     <Dialog.Positioner>
-                        <Dialog.Content>
+                        <Dialog.Content mx={4}>
                             <Dialog.Header>
-                                <Dialog.Title>Are you sure you want to delete this route?</Dialog.Title>
+                                <Dialog.Title>Delete this route?</Dialog.Title>
                             </Dialog.Header>
+                            <Dialog.Body>
+                                <Text color="fg.muted">
+                                    <Text as="span" fontWeight="semibold" color="fg">{actionRoute?.routeName}</Text> will be removed from this browser. This can't be undone.
+                                </Text>
+                            </Dialog.Body>
                             <Dialog.Footer>
                                 <Dialog.ActionTrigger asChild>
-                                    <Button variant="outline">Close</Button>
+                                    <Button variant="outline">Cancel</Button>
                                 </Dialog.ActionTrigger>
-                                <Button
-                                    colorPalette="red"
-                                    variant="subtle"
-                                    loading={refresh}
-                                    onClick={() => handleDeleteRoute(actionRoute?.id)}
-                                >
-                                    Delete
-                                </Button>
+                                <Button colorPalette="red" loading={deleting} onClick={handleDeleteRoute}>Delete</Button>
                             </Dialog.Footer>
                         </Dialog.Content>
                     </Dialog.Positioner>
@@ -730,9 +591,8 @@ const App = () => {
             </Dialog.Root>
 
             <Toaster />
-
         </VStack>
-    )
-}
+    );
+};
 
-export default App
+export default App;

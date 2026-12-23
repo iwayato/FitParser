@@ -3,45 +3,45 @@ import {
     MapContainer,
     TileLayer,
     Polyline,
-    Circle,
     CircleMarker,
     useMap,
 } from 'react-leaflet'
 import "leaflet/dist/leaflet.css";
 
-const InvalidateSize = () => {
+const ROUTE_COLOR = '#0d9488';
+
+// Frame the whole route once the container has its final size (dialogs animate in)
+const FitRoute = ({ points }) => {
     const map = useMap();
     useEffect(() => {
-        setTimeout(() => map.invalidateSize(), 0);
-    }, [map]);
+        const fit = () => {
+            map.invalidateSize();
+            if (points.length) map.fitBounds(points, { padding: [24, 24] });
+        };
+        const id = setTimeout(fit, 0);
+        return () => clearTimeout(id);
+    }, [map, points]);
     return null;
 };
 
 const Map = ({ points, height = '100%', highlight = null }) => {
+    if (!points?.length) return null;
     return (
         <MapContainer
-            center={[
-                points.reduce((acc, cv) => acc + cv[0], 0) / points.length,
-                points.reduce((acc, cv) => acc + cv[1], 0) / points.length
-            ]}
-            zoom={13}
+            bounds={points}
+            boundsOptions={{ padding: [24, 24] }}
             scrollWheelZoom={true}
             style={{ height, width: '100%' }}
         >
-            <InvalidateSize />
-            <TileLayer url='https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png' />
-            <Polyline
-                pathOptions={{color: 'blue', weight: 5}}
-                positions={points}
+            <FitRoute points={points} />
+            <TileLayer
+                url='https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png'
+                attribution='&copy; OpenStreetMap contributors'
             />
-            <Circle
-                center={points[0]}
-                pathOptions={{color: 'green', fillOpacity: 1, weight: 20}}
-            />
-            <Circle
-                center={points[points.length - 1]}
-                pathOptions={{color: 'red', fillOpacity: 1, weight: 20}}
-            />
+            <Polyline pathOptions={{ color: ROUTE_COLOR, weight: 4, opacity: 0.9 }} positions={points} />
+            {/* Start and finish */}
+            <CircleMarker center={points[0]} radius={7} pathOptions={{ color: 'white', weight: 3, fillColor: '#16a34a', fillOpacity: 1 }} />
+            <CircleMarker center={points[points.length - 1]} radius={7} pathOptions={{ color: 'white', weight: 3, fillColor: '#dc2626', fillOpacity: 1 }} />
             {highlight && (
                 <CircleMarker
                     center={highlight}

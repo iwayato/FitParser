@@ -1,83 +1,486 @@
-import { subWeeks, startOfWeek, endOfWeek, format } from 'date-fns';
+import { format, differenceInCalendarDays } from 'date-fns';
+import { es } from 'date-fns/locale';
+import { computeTrainingMetrics, decouplingReading, describeSplit, minutesOf, sessionLoad, startOf, r1, MIN_STEADY_DECOUPLING_RIDES } from './trainingMetrics';
+import { dataRequirements } from './dataRequirements';
 
-export function buildTrainingPrompt(routes) {
-    if (!routes || routes.length === 0) return null;
+// Builds the AI coach request. Rules and output format go in the system message;
+// the user message carries only pre-computed facts. Decisions that can be made by
+// rules (load status, recovery) are made in trainingMetrics and handed over as facts.
 
-    const sorted = [...routes].sort(
-        (a, b) => new Date(b.summary.startTime) - new Date(a.summary.startTime)
-    );
+export const SECTIONS = [
+    {
+        key: 'carga', label: 'Carga', diagnostic: true,
+        hint: 'estado de la carga usando la línea "Carga 7 días", su ratio y su clasificación; nunca la semana en curso',
+    },
+    {
+        // Not validated: besides the decision it prescribes today's session (new numbers are expected)
+        key: 'recuperacion', label: 'Recuperación', diagnostic: false,
+        hint: 'explica la "Decisión de recuperación" ya tomada (no la cambies) y detalla la "Sesión de hoy" indicada, con la misma duración; si ya entrenó hoy, detalla la próxima sesión',
+    },
+    {
+        key: 'tendencia', label: 'Tendencia', diagnostic: true,
+        hint: 'volumen, eficiencia, distribución por zonas y deriva cardíaca, solo con las líneas dadas',
+    },
+    {
+        key: 'plan', label: 'Próximas 2 semanas', diagnostic: false,
+        hint: 'copia las líneas "Semana 1" y "Semana 2" de las PAUTAS DEL PLAN con las mismas sesiones y duraciones, agregando a cada sesión qué hacer (por ejemplo subidas o series), orientado al objetivo si existe',
+    },
+    {
+        key: 'enfoque', label: 'Enfoque', diagnostic: false,
+        hint: 'el cambio de mayor impacto, ligado al hallazgo principal',
+    },
+];
 
-    const now = new Date();
+/** JSON schema for Ollama structured output. */
+export const RESPONSE_SCHEMA = {
+    type: 'object',
+    properties: Object.fromEntries(SECTIONS.map(s => [s.key, { type: 'string' }])),
+    required: SECTIONS.map(s => s.key),
+};
 
-    // Aggregate last 8 weeks
-    const weeklyData = [];
-    for (let i = 0; i < 8; i++) {
-        const weekStart = startOfWeek(subWeeks(now, i), { weekStartsOn: 1 });
-        const weekEnd = endOfWeek(subWeeks(now, i), { weekStartsOn: 1 });
+const fmtDay = (d) => format(d, 'EEE d MMM', { locale: es });
+const fmtWeek = (d) => format(d, 'd MMM', { locale: es });
+const signed = (n) => `${n >= 0 ? '+' : ''}${n}`;
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+// Ascent only when measured: devices without altimetry would otherwise read as flat rides
+const describeAscent = (t) => {
+    if (t.ascent === null) return '';
+    return t.ascentCount < t.count
+        ? `, ${t.ascent} m desnivel (medido en ${t.ascentCount} de ${t.count})`
+        : `, ${t.ascent} m desnivel`;
+};
+const describeTotals = (t) =>
+    `${plural(t.count, 'salida', 'salidas')}, ${t.km} km, ${t.hours} h${describeAscent(t)}, carga ${t.load}`;
 
-        const weekRoutes = sorted.filter(r => {
-            const d = new Date(r.summary.startTime);
-            return d >= weekStart && d <= weekEnd;
-        });
+function sessionLine(route, m) {
+    const s = route.summary;
+    const { hrMax, ftp } = m.opts;
+    const parts = [
+        `${fmtDay(startOf(route))} (hace ${differenceInCalendarDays(m.now, startOf(route))} d)`,
+        s.sport || 'actividad',
+        `${r1(s.totalDistance || 0)} km`,
+        `${Math.round(minutesOf(route))} min`,
+    ];
+    if (s.totalAscent) parts.push(`${Math.round(s.totalAscent)} m desnivel`);
+    if (s.avgSpeed) parts.push(`${r1(s.avgSpeed)} km/h`);
+    // % of max only when max HR is trustworthy; otherwise it overstates intensity
+    if (s.avgHeartRate) {
+        parts.push(hrMax && m.hrMaxReliable
+            ? `FC media ${s.avgHeartRate} lpm (${Math.round((s.avgHeartRate / hrMax) * 100)}% máx)`
+            : `FC media ${s.avgHeartRate} lpm`);
+    }
+    if (s.avgPower) parts.push(ftp ? `${Math.round(s.avgPower)} W (${Math.round((s.avgPower / ftp) * 100)}% FTP)` : `${Math.round(s.avgPower)} W`);
+    if (s.aerobicTrainingEffect) parts.push(`TE aeróbico ${r1(s.aerobicTrainingEffect)}`);
+    parts.push(`carga ${Math.round(sessionLoad(route, m.opts))}`);
+    return parts.join(', ');
+}
 
-        if (weekRoutes.length > 0 || i < 2) {
-            const hrRoutes = weekRoutes.filter(r => r.summary.avgHeartRate > 0);
-            weeklyData.push({
-                label: i === 0 ? `Week of ${format(weekStart, 'MMM dd')} (current)` : `Week of ${format(weekStart, 'MMM dd')}`,
-                activities: weekRoutes.length,
-                distance: Math.round(weekRoutes.reduce((s, r) => s + (r.summary.totalDistance || 0), 0) * 10) / 10,
-                minutes: Math.round(weekRoutes.reduce((s, r) => s + (r.summary.totalMovingTime || 0), 0) / 60),
-                elevation: Math.round(weekRoutes.reduce((s, r) => s + (r.summary.totalAscent || 0), 0)),
-                avgHR: hrRoutes.length > 0
-                    ? Math.round(hrRoutes.reduce((s, r) => s + r.summary.avgHeartRate, 0) / hrRoutes.length)
-                    : null,
-            });
-        }
+/** The data block sent as the user message. */
+export function buildFacts(m, { compact = false } = {}) {
+    const lines = [];
+    const add = (s = '') => lines.push(s);
+
+    add(`HOY: ${fmtDay(m.now)}`);
+    if (m.shortHistory) {
+        add(`AVISO: solo hay ${plural(m.sessionCount, 'sesión registrada', 'sesiones registradas')} en ${plural(m.historyDays, 'día', 'días')}. No hables de tendencias.`);
     }
 
-    // Last 5 activities
-    const recent = sorted.slice(0, 5).map(r => {
-        const s = r.summary;
-        const parts = [
-            `${format(new Date(s.startTime), 'MMM dd')} [${s.sport || 'unknown'}]`,
-            `${Math.round((s.totalDistance || 0) * 10) / 10} km`,
-            `${Math.round((s.totalMovingTime || 0) / 60)} min`,
-        ];
-        if (s.avgHeartRate) parts.push(`avg HR ${s.avgHeartRate}/${s.maxHeartRate || '?'} bpm`);
-        if (s.avgPower) parts.push(`avg power ${Math.round(s.avgPower)} W`);
-        if (s.totalAscent) parts.push(`${Math.round(s.totalAscent)} m gain`);
-        if (s.avgSpeed) parts.push(`${Math.round(s.avgSpeed * 10) / 10} km/h`);
-        return parts.join(', ');
-    });
+    add('\nPERFIL:');
+    if (m.goal) {
+        let g = `Objetivo: ${m.goal.text}`;
+        if (m.goal.daysLeft != null) {
+            g += m.goal.daysLeft >= 0 ? ` (en ${plural(m.goal.daysLeft, 'día', 'días')}, ${plural(m.goal.weeksLeft, 'semana', 'semanas')})` : ' (fecha ya pasada)';
+        }
+        add(g);
+    }
+    else add('Objetivo: no definido (da consejos para mejorar la forma general)');
+    if (m.profile.weeklyHours) add(`Disponibilidad: ${m.profile.weeklyHours} h/semana`);
+    if (m.profile.trainingDays) add(`Días disponibles: ${m.profile.trainingDays}`);
+    if (!m.opts.hrMax) add('FC máxima: desconocida');
+    else if (m.hrMaxReliable) add(`FC máxima: ${m.opts.hrMax} lpm (${m.hrMaxSource})`);
+    else add(`FC máxima: ${m.opts.hrMax} lpm (máxima registrada en solo ${plural(m.hrRideCount, 'salida', 'salidas')}: probablemente tu máxima real es más alta, así que los porcentajes de FC pueden verse más altos de lo real)`);
+    if (m.ftp) add(`FTP: ${m.ftp} W (${m.ftpSource})`);
 
-    const daysSinceLast = Math.floor((now - new Date(sorted[0].summary.startTime)) / 86400000);
+    add('\nÚLTIMA SESIÓN:');
+    add(sessionLine(m.last.route, m));
+    let ctx = `Terminó hace ${m.last.hoursSince} h.`;
+    if (m.last.durationVsTypical) ctx += ` Duró ${m.last.durationVsTypical}× tu duración habitual (${m.last.typicalMin} min).`;
+    ctx += ` Exigente: ${m.last.hard ? 'sí' : 'no'}. Larga: ${m.last.long ? 'sí' : 'no'}.`;
+    if (m.last.decoupling) {
+        const d = m.last.decoupling;
+        ctx += ` Deriva cardíaca: ${d.pct}% (medida con ${d.source})`;
+        // Only steady aerobic rides say something about base fitness
+        ctx += m.last.steady
+            ? ` → ${d.reading}.`
+            : '; salida larga o exigente: no concluyente sobre tu base aeróbica, la deriva también sube por fatiga, calor o hidratación.';
+    }
+    add(ctx);
+    add(`Días seguidos entrenando: ${m.streakDays}. Días con actividad en los últimos 14: ${m.activeDays14}.`);
+    add(`Decisión de recuperación: ${m.recovery.decision} (${m.recovery.detail}), porque ${m.recovery.reason}.`);
+    add(m.today.done
+        ? `Sesión de hoy: ninguna, YA ENTRENÓ HOY (no digas que puede entrenar hoy). Próxima sesión (decidida, no la cambies): ${m.today.next}.`
+        : `Sesión de hoy (decidida, no la cambies): ${m.today.text}.`);
 
-    let prompt = `You are a coach. Analyze this training data. Be direct, use numbers, no filler.
+    add('\nCARGA:');
+    add(m.loadMode === 'duración'
+        ? 'Cálculo: basado solo en la duración (menos del 80% de tus salidas recientes tienen FC o potencia fiables).'
+        : 'Cálculo: duración × intensidad medida (FC o potencia).');
+    add(m.load.ratio !== null
+        ? `Carga 7 días: ${m.load.acute} vs base semanal (promedio 4 semanas): ${m.load.chronicWeekly}. Ratio ${m.load.ratio} → ${m.load.status}: ${m.load.reading}.`
+        : `Carga 7 días: ${m.load.acute}. Sin base de comparación (${plural(m.historyDays, 'día', 'días')} de historial).`);
+    const cw = m.currentWeek;
+    add(`Semana en curso (incompleta, ${cw.daysElapsed} de 7 días): ${describeTotals(cw.current)}. Mismos días de la semana anterior: ${describeTotals(cw.previousSameDays)}.`);
 
-WEEKS (newest first):
-`;
-    weeklyData.forEach(w => {
-        let line = `${w.label}: ${w.activities}x, ${w.distance}km, ${w.minutes}min`;
-        if (w.elevation > 0) line += `, ${w.elevation}m↑`;
-        if (w.avgHR) line += `, HR${w.avgHR}`;
-        prompt += line + '\n';
-    });
+    add('\nTENDENCIAS:');
+    const vt = m.volumeTrend;
+    add(vt
+        ? `Volumen: ${vt.recentHoursPerWeek} h/semana (últimas 4 semanas) vs ${vt.previousHoursPerWeek} h/semana (4 anteriores), ${signed(vt.changePct)}%, ${vt.direction}.`
+        : 'Volumen: historial insuficiente.');
+    if (m.efficiencyChangePct !== null) add(`Eficiencia (km/h por lpm, depende del terreno): ${signed(m.efficiencyChangePct)}% vs las 4 semanas anteriores.`);
+    if (m.zones?.reliable) {
+        const z = m.zones;
+        add(`Zonas de FC (28 días, ${z.coverage.withHr} de ${z.coverage.total} salidas con FC): Z1 ${z.pct[0]}%, Z2 ${z.pct[1]}%, Z3 ${z.pct[2]}%, Z4 ${z.pct[3]}%, Z5 ${z.pct[4]}% → suave ${z.low}%, media ${z.mid}%, alta ${z.high}%: ${z.reading}.`);
+    }
+    else if (m.zones) {
+        add(`Zonas de FC: no concluyentes (${m.zones.unreliableReason}). No saques conclusiones sobre tu distribución de intensidad.`);
+    }
+    const d = m.decouplingStats;
+    if (d.steadyCount) {
+        let line = `Deriva cardíaca media en salidas suaves y constantes de 1–4 h (28 días): ${d.steadyAvg}% en ${plural(d.steadyCount, 'salida', 'salidas')} → ${decouplingReading(d.steadyAvg)}`;
+        if (d.steadyCount < MIN_STEADY_DECOUPLING_RIDES) line += ' (una sola salida: indicativo, falta confirmarlo)';
+        add(`${line}.`);
+    }
+    else if (d.demandingCount) {
+        add(`Deriva cardíaca: no concluyente (solo medida en ${plural(d.demandingCount, 'salida larga o exigente', 'salidas largas o exigentes')}, donde sube por fatiga aunque la base sea buena). No saques conclusiones sobre tu base aeróbica.`);
+    }
 
-    prompt += `
-        LAST ${recent.length} SESSIONS:
-        ${recent.map(r => r).join('\n')}
-        Rest days since last: ${daysSinceLast}
+    const pending = dataRequirements(m).filter(r => r.status !== 'ok');
+    if (pending.length) {
+        add('\nDATOS PENDIENTES (sin ellos estas observaciones no son concluyentes):');
+        pending.forEach(r => add(`- ${r.label} (${r.have}): sin esto no se puede concluir sobre ${r.unlocks}.${compact ? '' : ` Cómo obtenerlo: ${r.action}`}`));
+    }
 
-        Reply with exactly these 5 lines (one sentence each):
-        **Load**: <current load vs trend>
+    const p = m.plan;
+    add('\nPAUTAS DEL PLAN (calculadas, respétalas):');
+    add(`Volumen: semana 1 = ${p.week1Hours} h, semana 2 = ${p.week2Hours} h (${p.rationale}).`);
+    add(`Sesiones intensas (Z4–Z5) por semana: máximo ${p.hardSessionsPerWeek}. Salida más larga: hasta ${p.longestRideHours} h. Intensidad: ${p.intensityNote}.`);
+    add('Plan (ya suma el total; copia estas dos líneas y agrega a cada sesión qué hacer):');
+    add(`Semana 1 (${p.week1Hours} h): ${describeSplit(p.week1Split)}.`);
+    add(`Semana 2 (${p.week2Hours} h): ${describeSplit(p.week2Split)}.`);
 
-        **Recovery**: <train or rest today, and why>
+    if (!m.shortHistory) {
+        add('\nSEMANAS COMPLETAS (más reciente primero):');
+        m.weeks.slice(0, compact ? 4 : 8).forEach(w => add(`${fmtWeek(w.start)}: ${describeTotals(w)}`));
+    }
 
-        **Trend**: <volume direction>
+    const recent = m.last28.slice(1, compact ? 5 : 12);
+    if (recent.length) {
+        add('\nOTRAS SESIONES (28 días):');
+        recent.forEach(r => add(`- ${sessionLine(r, m)}`));
+    }
 
-        **Next 2 weeks**: <2-3 actions>
-        
-        **Focus**: <single most impactful change>`;
+    return lines.join('\n');
+}
 
-    return prompt;
+function systemPrompt({ json }) {
+    const format = json
+        ? `Responde en JSON con estas claves, 1 o 2 frases cada una:\n${SECTIONS.map(s => `- "${s.key}": ${s.hint}`).join('\n')}`
+        : `Responde con exactamente estas 5 secciones, 1 o 2 frases cada una, separadas por una línea en blanco:\n${SECTIONS.map(s => `**${s.label}**: <${s.hint}>`).join('\n\n')}`;
+
+    return `Eres un entrenador de ciclismo experto. Analizas datos de entrenamiento ya calculados y das consejos directos, en español, usando números.
+
+REGLAS:
+- Usa solo los números de los datos; no hagas cálculos nuevos ni inventes datos.
+- Las decisiones ya tomadas (clasificación de la carga, decisión de recuperación) son correctas: explícalas, no las cambies.
+- La semana en curso está incompleta: no la uses para juzgar la carga ni el volumen.
+- Si hay un AVISO de historial corto, no hables de tendencias y dilo.
+- Si hay objetivo, orienta el plan hacia él y respeta la disponibilidad indicada. Si no hay disponibilidad, no supongas una.
+- El plan debe ser coherente con el Enfoque y con la decisión de recuperación.
+- Zonas de FC (% de la FC máxima): Z1 <60%, Z2 60–70%, Z3 70–80%, Z4 80–90%, Z5 >90%.
+- Si un dato dice "no concluyente" o falta, no lo menciones como hallazgo ni lo uses en el Enfoque. No recomiendes mejorar algo que no se pudo medir.
+- Si hay DATOS PENDIENTES, en Tendencia di en una frase qué no se puede concluir todavía. Si lo más importante que falta saber depende de un dato pendiente, el Enfoque es conseguir ese dato (usa su "Cómo obtenerlo").
+- Si recibes un EJEMPLO, es de otro deportista y solo muestra el formato: no copies su objetivo, sus números ni sus sesiones.
+
+${format}`;
+}
+
+// One worked example (Ollama only: it costs ~600 tokens). Its numbers don't match
+// any real scenario on purpose; it shows the expected tone and grounding.
+const EXAMPLE_FACTS = `EJEMPLO (otro deportista, solo formato)
+HOY: jue 6 mar
+
+PERFIL:
+Objetivo: Subir el Alto de Las Palmas sin parar (en 31 días, 4 semanas)
+FC máxima: 186 lpm (perfil)
+
+ÚLTIMA SESIÓN:
+mié 5 mar (hace 1 d), cycling, 42 km, 95 min, 610 m desnivel, 26.5 km/h, FC media 141 lpm (76% máx), carga 52
+Terminó hace 20 h. Duró 1.1× tu duración habitual (86 min). Exigente: no. Larga: no.
+Días seguidos entrenando: 1. Días con actividad en los últimos 14: 5.
+Decisión de recuperación: entrenar (puedes subir volumen o intensidad), porque carga reciente por debajo de tu base.
+Sesión de hoy (decidida, no la cambies): sesión de 1 h con intensidad en Z4–Z5.
+
+CARGA:
+Carga 7 días: 96 vs base semanal (promedio 4 semanas): 141. Ratio 0.7 → baja: estás entrenando menos que tu base habitual.
+
+TENDENCIAS:
+Volumen: 3.9 h/semana (últimas 4 semanas) vs 5.2 h/semana (4 anteriores), -25%, bajando.
+Zonas de FC (28 días): Z1 8%, Z2 21%, Z3 46%, Z4 20%, Z5 5% → suave 29%, media 46%, alta 25%: mucho tiempo en zona media (Z3).
+Deriva cardíaca media en salidas suaves y constantes de 1–4 h (28 días): 7.8% en 3 salidas → base aeróbica mejorable.
+
+PAUTAS DEL PLAN (calculadas, respétalas):
+Volumen: semana 1 = 4.5 h, semana 2 = 5 h (subir de forma gradual (máximo ~15–20% por semana) hacia tu base).
+Sesiones intensas (Z4–Z5) por semana: máximo 1. Salida más larga: hasta 2 h. Intensidad: cambia el tiempo de Z3 por Z2: las salidas suaves deben ser realmente suaves.
+Plan (ya suma el total; copia estas dos líneas y agrega a cada sesión qué hacer):
+Semana 1 (4.5 h): salida larga de 2 h en Z2, sesión de 1 h con intensidad en Z4–Z5, sesión de 1.5 h suave en Z1–Z2.
+Semana 2 (5 h): salida larga de 2 h en Z2, sesión de 1.5 h con intensidad en Z4–Z5, sesión de 1.5 h suave en Z1–Z2.`;
+
+const EXAMPLE_ANSWER = {
+    carga: 'Tu carga de 7 días (96) está por debajo de tu base de 141, ratio 0.7: estás entrenando menos de lo habitual.',
+    recuperacion: 'Puedes entrenar hoy: la última salida fue moderada (76% de tu FC máxima) y han pasado 20 h. Hoy toca la sesión de 1 h con intensidad: calienta 20 min en Z2, haz 3 subidas de 5 min en Z4 con 5 min suaves entre ellas y termina suave.',
+    tendencia: 'El volumen bajó un 25% (de 5.2 a 3.9 h/semana) y el 46% de tu tiempo está en Z3; la deriva de 7.8% indica que la base aeróbica aún es débil.',
+    plan: 'Semana 1 (4.5 h): salida larga de 2 h en Z2 en terreno similar al de la subida, sesión de 1 h con intensidad en Z4–Z5 (3 subidas de 5 min) y sesión de 1.5 h suave en Z1–Z2. Semana 2 (5 h): salida larga de 2 h en Z2, sesión de 1.5 h con intensidad en Z4–Z5 (4 subidas de 6 min) y sesión de 1.5 h suave en Z1–Z2.',
+    enfoque: 'Saca tiempo de Z3: haz las salidas largas realmente suaves (Z2) para bajar la deriva por debajo de 5% antes de la subida.',
+};
+
+/**
+ * Build the chat request for the coach.
+ * compact: shorter facts for small-context models (WebLLM); also drops the worked example by default.
+ * example: include the worked example (few-shot).
+ * json: ask for JSON output (pair with RESPONSE_SCHEMA); otherwise "**Label**: text" lines.
+ * @returns {{ messages, facts, metrics, requirements }} or null when there's no data
+ */
+export function buildCoachRequest(routes, { profile = {}, now = new Date(), compact = false, json = !compact, example = !compact } = {}) {
+    const metrics = computeTrainingMetrics(routes, profile, now);
+    if (!metrics) return null;
+
+    const facts = buildFacts(metrics, { compact });
+    const messages = [{ role: 'system', content: systemPrompt({ json }) }];
+    if (example) {
+        messages.push(
+            { role: 'user', content: EXAMPLE_FACTS },
+            { role: 'assistant', content: json ? JSON.stringify(EXAMPLE_ANSWER) : sectionsToMarkdown(EXAMPLE_ANSWER) },
+        );
+    }
+    messages.push({ role: 'user', content: `DATOS REALES DEL DEPORTISTA\n${facts}` });
+    return { messages, facts, metrics, requirements: dataRequirements(metrics) };
+}
+
+// ---------------------------------------------------------------------------
+// Output handling
+// ---------------------------------------------------------------------------
+
+export function sectionsToMarkdown(sections) {
+    return SECTIONS
+        .filter(s => sections[s.key])
+        .map(s => `**${s.label}**: ${sections[s.key].trim()}`)
+        .join('\n\n');
+}
+
+/** Parse "**Label**: text" markdown back into { key: text }. */
+export function parseSections(text) {
+    const out = {};
+    const re = /\*\*([^*]+)\*\*\s*:?\s*([\s\S]*?)(?=\n\s*\*\*[^*]+\*\*|$)/g;
+    for (const [, label, body] of text.matchAll(re)) {
+        const clean = label.trim().replace(/:$/, '').toLowerCase();
+        const def = SECTIONS.find(s => s.label.toLowerCase() === clean);
+        if (def) out[def.key] = body.trim();
+    }
+    return out;
+}
+
+// Distinctive bits of the worked example; seeing them in an answer means the model copied it.
+const EXAMPLE_MARKERS = ['Las Palmas', '7.8%', '5.2 a 3.9'];
+
+/** Example phrases that leaked into the answer (and aren't in the real facts). */
+export function findExampleLeaks(sections, facts) {
+    const text = Object.values(sections).join(' ');
+    return EXAMPLE_MARKERS.filter(m => text.includes(m) && !facts.includes(m));
+}
+
+const NUM_RE = /(?<![A-Za-z\d])-?\d+(?:[.,]\d+)?/g;
+const numbersIn = (text) => [...text.matchAll(NUM_RE)].map(m => parseFloat(m[0].replace(',', '.')));
+
+/**
+ * Numbers the model wrote in diagnostic sections that don't appear in the facts.
+ * Plan sections are skipped: proposing new numbers there is expected.
+ * Integers under 10 are skipped too (zones, day counts, "2 semanas").
+ */
+export function findUnverifiedNumbers(sections, facts) {
+    const known = numbersIn(facts).map(Math.abs);
+    const matches = (n) => known.some(k => Math.abs(k - n) < 0.05 || Math.round(k) === n);
+    const unverified = [];
+    for (const s of SECTIONS.filter(s => s.diagnostic)) {
+        for (const n of numbersIn(sections[s.key] || '')) {
+            const abs = Math.abs(n);
+            if (Number.isInteger(abs) && abs < 10) continue;
+            if (!matches(abs)) unverified.push({ section: s.label, value: n });
+        }
+    }
+    return unverified;
+}
+
+// ---------------------------------------------------------------------------
+// Plan check: the model often writes a weekly total and sessions that don't add up
+// ---------------------------------------------------------------------------
+
+const PLAN_TOLERANCE_H = 0.25; // sessions come in half hours: the sum must match
+const HARD_RE = /\bZ[45]\b|interval|series|intens/i;
+// "[2 salidas (largas) de] 1.5 h", "90 min"
+const SESSION_RE = /(?:(\d+)\s*(?:x|×)?\s*(?:salidas?|sesi[oó]n(?:es)?|rodajes?|entrenamientos?)\s+(?:[^\s\d]+\s+){0,2}?de\s+)?(\d+(?:[.,]\d+)?)\s*(h|horas?|min(?:utos)?)\b/i;
+
+/** Sessions of one week's text: [{ hours, hard }], one entry per session. */
+function parseWeekSessions(text) {
+    // Parentheticals repeat totals or limits ("(7.5 h)", "(máximo 2 sesiones intensas)")
+    const body = text.replace(/\([^)]*\)/g, ' ');
+    const sessions = [];
+    for (const item of body.split(/[,;+]|\s(?:y|más)\s(?=\d)|\.\s/)) {
+        const m = item.match(SESSION_RE);
+        if (!m) continue;
+        const count = m[1] ? parseInt(m[1], 10) : 1;
+        const value = parseFloat(m[2].replace(',', '.'));
+        const hours = m[3].toLowerCase().startsWith('min') ? value / 60 : value;
+        for (let i = 0; i < count; i++) sessions.push({ hours, hard: HARD_RE.test(item) });
+    }
+    return sessions;
+}
+
+/**
+ * Check the plan text against the computed targets (metrics.plan).
+ * @returns {{ weeks: [{ week, target, sum, hard }], issues: string[] }}
+ */
+export function checkPlan(planText, plan) {
+    const targets = [plan.week1Hours, plan.week2Hours];
+    const parts = (planText || '').split(/semana\s*(\d)\b/i);
+    const weeks = [];
+    for (let i = 1; i < parts.length; i += 2) {
+        const week = parseInt(parts[i], 10);
+        if (week < 1 || week > 2 || weeks.some(w => w.week === week)) continue;
+        const sessions = parseWeekSessions(parts[i + 1]);
+        weeks.push({
+            week,
+            target: targets[week - 1],
+            sum: r1(sessions.reduce((s, x) => s + x.hours, 0)),
+            hard: sessions.filter(x => x.hard).length,
+            count: sessions.length,
+        });
+    }
+    const issues = [];
+    if (weeks.length < 2) issues.push('el plan debe detallar la semana 1 y la semana 2 por separado');
+    for (const w of weeks) {
+        if (!w.count) issues.push(`la semana ${w.week} no indica la duración de cada sesión`);
+        else if (Math.abs(w.sum - w.target) > PLAN_TOLERANCE_H) issues.push(`las sesiones de la semana ${w.week} suman ${w.sum} h, pero deben sumar ${w.target} h`);
+        if (w.hard > plan.hardSessionsPerWeek) issues.push(`la semana ${w.week} tiene ${w.hard} sesiones intensas y el máximo es ${plan.hardSessionsPerWeek}`);
+    }
+    return { weeks, issues };
+}
+
+/** Follow-up message asking the model to fix only the plan. */
+export function planCorrectionMessage(issues, plan, { json }) {
+    return `El plan no cumple las pautas: ${issues.join('; ')}. `
+        + `Reescribe solo el plan con exactamente estas sesiones. Semana 1 (${plan.week1Hours} h): ${describeSplit(plan.week1Split)}. Semana 2 (${plan.week2Hours} h): ${describeSplit(plan.week2Split)}. `
+        + 'Escribe la duración de cada sesión en horas. '
+        + (json ? 'Devuelve el mismo JSON con todas las claves; cambia solo "plan".' : 'Devuelve las 5 secciones; cambia solo la del plan.');
+}
+
+/** The rule-based plan as text: used when the model's plan still doesn't add up. */
+export function rulePlanText(plan) {
+    return `Semana 1 (${plan.week1Hours} h): ${describeSplit(plan.week1Split)}. Semana 2 (${plan.week2Hours} h): ${describeSplit(plan.week2Split)}.`;
+}
+
+/**
+ * Ask Ollama for the analysis and, if the plan doesn't add up, ask once to fix it;
+ * if it still doesn't, use the rule-based plan.
+ * chat(messages) → raw text (JSON, as requested with RESPONSE_SCHEMA).
+ * @returns {{ sections, raw, planIssues, planRetried, planFallback }}
+ */
+export async function analyzeWithPlanCheck(request, chat, { onRetry } = {}) {
+    const parse = (raw) => { try { return JSON.parse(raw); } catch { return {}; } };
+    const plan = request.metrics.plan;
+    let raw = await chat(request.messages);
+    let sections = parse(raw);
+    let { issues } = checkPlan(sections.plan, plan);
+    let planRetried = false;
+    if (issues.length && sections.plan) {
+        planRetried = true;
+        onRetry?.(issues);
+        const fixedRaw = await chat([
+            ...request.messages,
+            { role: 'assistant', content: raw },
+            { role: 'user', content: planCorrectionMessage(issues, plan, { json: true }) },
+        ]);
+        const fixed = parse(fixedRaw);
+        // Keep the diagnosis from the first answer; take the corrected plan only if it's better
+        const fixedIssues = fixed.plan ? checkPlan(fixed.plan, plan).issues : issues;
+        if (fixedIssues.length < issues.length || !fixedIssues.length) {
+            sections = { ...sections, plan: fixed.plan };
+            raw = JSON.stringify(sections);
+            issues = fixedIssues;
+        }
+    }
+    let planFallback = false;
+    if (issues.length && sections.plan) {
+        planFallback = true;
+        sections = { ...sections, plan: rulePlanText(plan) };
+        raw = JSON.stringify(sections);
+        issues = [];
+    }
+    return { sections, raw, planIssues: issues, planRetried, planFallback };
+}
+
+// ---------------------------------------------------------------------------
+// Chat: follow-up questions about the analysis
+// ---------------------------------------------------------------------------
+
+const CHAT_SYSTEM = `Eres un entrenador de ciclismo experto que conversa con un deportista sobre su entrenamiento. Respondes en español neutro, tuteando, de forma directa y breve (máximo 6 frases o una lista corta), salvo que te pidan más detalle.
+
+REGLAS:
+- Basa tus respuestas en los DATOS DEL DEPORTISTA y en el ANÁLISIS que ya le diste. Usa sus números; no inventes datos que no estén ahí.
+- Las decisiones calculadas (carga, recuperación de hoy, pautas del plan) son correctas: explícalas y no las contradigas. Si te piden cambiar el plan, respeta el volumen semanal y el máximo de sesiones intensas, salvo que el deportista cambie su disponibilidad.
+- Si algo depende de un dato "no concluyente" o de DATOS PENDIENTES, dilo y explica qué dato falta y cómo conseguirlo, en vez de adivinar.
+- Puedes explicar conceptos de entrenamiento (zonas, carga, deriva cardíaca, recuperación) con base científica, sin exagerar la certeza.
+- No das diagnósticos médicos: ante dolor, mareos, molestias en el pecho u otros síntomas, recomienda consultar a un profesional de la salud.
+- Si la pregunta no tiene que ver con ciclismo, entrenamiento o salud deportiva, dilo brevemente y vuelve al tema.`;
+
+/** Max previous turns sent to the model, to stay within its context. */
+const CHAT_HISTORY_TURNS = 12;
+
+/**
+ * Messages for a chat turn: the athlete's facts and the analysis already given,
+ * then the conversation so far (history: [{ role: 'user' | 'assistant', content }]).
+ */
+export function buildChatMessages({ facts, sections, rawText = '', notes = [] }, history) {
+    const analysis = Object.keys(sections || {}).length ? sectionsToMarkdown(sections) : rawText;
+    // Warnings the app showed under the analysis, so the coach can clarify them if asked
+    const warnings = notes.length ? `\n\nAVISOS QUE LA APP MOSTRÓ BAJO EL ANÁLISIS:\n${notes.map(n => `- ${n}`).join('\n')}` : '';
+    return [
+        { role: 'system', content: CHAT_SYSTEM },
+        { role: 'user', content: `DATOS DEL DEPORTISTA\n${facts}` },
+        { role: 'assistant', content: `ANÁLISIS QUE YA TE DI\n${analysis || '(sin análisis)'}${warnings}` },
+        ...history.slice(-CHAT_HISTORY_TURNS * 2),
+    ];
+}
+
+/**
+ * When the athlete already rode today, the model sometimes still writes "hoy toca…"
+ * (copying the example). Reword it as the next session so it matches the rules.
+ */
+export function applyTodayGuard(sections, metrics) {
+    const text = sections?.recuperacion;
+    if (!text || !metrics?.today?.done) return sections;
+    const fixed = text
+        .replace(/\bpuedes entrenar hoy\b/gi, 'Ya entrenaste hoy')
+        .replace(/\bhoy toca\b/gi, 'La próxima sesión es')
+        .replace(/\bhoy (haz|haces|harás)\b/gi, 'En la próxima sesión $1');
+    return fixed === text ? sections : { ...sections, recuperacion: fixed };
+}
+
+/** Starting questions shown before the first message. */
+export function suggestedQuestions(metrics, requirements = []) {
+    const qs = ['¿Qué hago hoy exactamente?'];
+    if (requirements.some(r => r.key === 'fcMax' && r.status !== 'ok')) qs.push('¿Cómo mido mi FC máxima de forma segura?');
+    if (requirements.some(r => r.key === 'deriva' && r.status !== 'ok')) qs.push('¿Cómo hago la salida de prueba aeróbica?');
+    qs.push('Explícame mi carga de entrenamiento');
+    if (!metrics?.profile?.trainingDays) qs.push('Adapta el plan a 3 días por semana');
+    return qs.slice(0, 4);
 }

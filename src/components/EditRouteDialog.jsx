@@ -90,7 +90,9 @@ const EditRouteDialog = ({ route, open, onOpenChange, onSave }) => {
     const errors = useMemo(() => {
         const errs = {};
         if (values.routeName.trim().length === 0) errs.routeName = 'Name is required';
-        if (values.startTime && Number.isNaN(new Date(values.startTime).getTime())) errs.startTime = 'Invalid date';
+        // Every list, chart and the coach rely on the start date: it can't be cleared
+        if (!values.startTime) errs.startTime = 'Start date is required';
+        else if (Number.isNaN(new Date(values.startTime).getTime())) errs.startTime = 'Invalid date';
         for (const f of NUMBER_FIELDS) {
             const v = values[f.key].trim();
             if (v !== '' && (!Number.isFinite(Number(v)) || Number(v) < 0)) errs[f.key] = 'Must be a positive number';
@@ -98,6 +100,15 @@ const EditRouteDialog = ({ route, open, onOpenChange, onSave }) => {
         for (const f of TIME_FIELDS) {
             const v = values[f.key].trim();
             if (v !== '' && Number.isNaN(parseDuration(v))) errs[f.key] = 'Use HH:MM:SS';
+        }
+        const moving = parseDuration(values.totalMovingTime);
+        const elapsed = parseDuration(values.totalTime);
+        if (!errs.totalTime && moving > 0 && elapsed > 0 && elapsed < moving) errs.totalTime = 'Must be at least the moving time';
+        const pairs = [['avgSpeed', 'maxSpeed'], ['avgHeartRate', 'maxHeartRate'], ['avgCadence', 'maxCadence'], ['avgPower', 'maxPower']];
+        for (const [avg, max] of pairs) {
+            const a = Number(values[avg]);
+            const m = Number(values[max]);
+            if (!errs[max] && values[avg].trim() && values[max].trim() && m < a) errs[max] = 'Must be at least the average';
         }
         return errs;
     }, [values]);
@@ -128,7 +139,7 @@ const EditRouteDialog = ({ route, open, onOpenChange, onSave }) => {
         for (const key of changedKeys) {
             const raw = values[key].trim();
             if (key === 'routeName') routeName = raw;
-            else if (key === 'startTime') summaryChanges.startTime = raw ? new Date(raw) : null;
+            else if (key === 'startTime') summaryChanges.startTime = new Date(raw);
             else if (TIME_FIELDS.some(f => f.key === key)) summaryChanges[key] = raw === '' ? null : parseDuration(raw);
             else summaryChanges[key] = raw === '' ? null : Number(raw);
         }
@@ -221,8 +232,7 @@ const EditRouteDialog = ({ route, open, onOpenChange, onSave }) => {
                                 <Button variant="outline">Cancel</Button>
                             </Dialog.ActionTrigger>
                             <Button
-                                colorPalette="green"
-                                variant="subtle"
+                                colorPalette="teal"
                                 loading={saving}
                                 disabled={hasErrors || changedKeys.length === 0}
                                 onClick={handleSave}

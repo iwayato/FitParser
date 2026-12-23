@@ -12,7 +12,7 @@ import {
     Stat,
     SimpleGrid,
 } from "@chakra-ui/react";
-import { useState, useEffect } from "react";
+import { useMemo, useState } from "react";
 import { LuChevronLeft, LuChevronRight } from "react-icons/lu";
 import { BsCalendar3 } from "react-icons/bs";
 import {
@@ -27,38 +27,39 @@ import {
     addMonths,
     subMonths,
 } from "date-fns";
-import routeStorage from "../utils/routeStorage";
-import { secondsToHHMM } from "../utils/otherParsers";
+import { fmtNumber, fmtClock, splitDuration } from "../utils/format";
 
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
-const CalendarDialog = ({ fileUploadLoader, importLoader, open, onOpenChange }) => {
+const dayKey = (d) => format(d, 'yyyy-MM-dd');
+
+const CalendarDialog = ({ routes, open, onOpenChange, onOpenRoute }) => {
     const today = new Date();
     const [currentMonth, setCurrentMonth] = useState(startOfMonth(today));
-    const [routes, setRoutes] = useState([]);
     const [activeDay, setActiveDay] = useState(null);
 
-    useEffect(() => {
-        const fetchRoutes = async () => {
-            const start = startOfMonth(currentMonth);
-            const end = endOfMonth(currentMonth);
-            const data = await routeStorage.getRoutesByDateRange(start, end);
-            setRoutes(data);
-        };
-        fetchRoutes();
-    }, [currentMonth, fileUploadLoader, importLoader]);
+    // Routes by day, built once instead of filtering every route for every cell
+    const byDay = useMemo(() => {
+        const map = new Map();
+        for (const r of routes) {
+            if (!r.summary?.startTime) continue;
+            const key = dayKey(new Date(r.summary.startTime));
+            if (!map.has(key)) map.set(key, []);
+            map.get(key).push(r);
+        }
+        return map;
+    }, [routes]);
 
     const calendarDays = eachDayOfInterval({
         start: startOfWeek(startOfMonth(currentMonth), { weekStartsOn: 1 }),
         end: endOfWeek(endOfMonth(currentMonth), { weekStartsOn: 1 }),
     });
 
-    const getRoutesForDay = (day) =>
-        routes.filter(r => isSameDay(new Date(r.summary.startTime), day));
+    const getRoutesForDay = (day) => byDay.get(dayKey(day)) ?? [];
 
     const isNextDisabled = isSameMonth(currentMonth, today);
 
-    const monthRoutes = routes.filter(r => isSameMonth(new Date(r.summary.startTime), currentMonth));
+    const monthRoutes = calendarDays.filter(d => isSameMonth(d, currentMonth)).flatMap(getRoutesForDay);
     const monthStats = monthRoutes.reduce(
         (acc, r) => ({
             activities: acc.activities + 1,
@@ -70,15 +71,17 @@ const CalendarDialog = ({ fileUploadLoader, importLoader, open, onOpenChange }) 
     );
 
     return (
-        <Dialog.Root size="full" open={open} onOpenChange={onOpenChange}>
-            <Dialog.Backdrop />
+        <Dialog.Root size="full" open={open} onOpenChange={onOpenChange} lazyMount unmountOnExit>
             <Portal>
                 <Dialog.Positioner>
                     <Dialog.Content>
-                        <Dialog.Header>
-                            <Dialog.Title>Route Calendar</Dialog.Title>
+                        <Dialog.Header borderBottomWidth="1px" py={3} display="flex" alignItems="center" justifyContent="space-between" gap={3}>
+                            <Dialog.Title>Calendar</Dialog.Title>
+                            <Dialog.CloseTrigger asChild position="static">
+                                <CloseButton size="sm" />
+                            </Dialog.CloseTrigger>
                         </Dialog.Header>
-                        <Dialog.Body pb={6}>
+                        <Dialog.Body py={5} maxW="6xl" mx="auto" w="full">
                             {/* Month navigation */}
                             <HStack justify="center" mb={4} gap={4}>
                                 <IconButton
@@ -101,33 +104,38 @@ const CalendarDialog = ({ fileUploadLoader, importLoader, open, onOpenChange }) 
                                 >
                                     <LuChevronRight />
                                 </IconButton>
+                                {!isNextDisabled && (
+                                    <Button size="xs" variant="outline" onClick={() => setCurrentMonth(startOfMonth(today))}>
+                                        Today
+                                    </Button>
+                                )}
                             </HStack>
 
                             {/* Monthly stats */}
                             {monthStats.activities > 0 && (
-                                <SimpleGrid columns={{ base: 2, md: 4 }} gap={3} mb={4}>
-                                    <Stat.Root borderWidth="1px" rounded="md" p={3}>
-                                        <Stat.Label>Activities</Stat.Label>
+                                <SimpleGrid columns={{ base: 2, md: monthStats.calories > 0 ? 4 : 3 }} gap={3} mb={4}>
+                                    <Stat.Root borderWidth="1px" rounded="lg" p={3}>
+                                        <Stat.Label>Rides</Stat.Label>
                                         <Stat.ValueText>{monthStats.activities}</Stat.ValueText>
                                     </Stat.Root>
-                                    <Stat.Root borderWidth="1px" rounded="md" p={3}>
-                                        <Stat.Label>Total distance</Stat.Label>
+                                    <Stat.Root borderWidth="1px" rounded="lg" p={3}>
+                                        <Stat.Label>Distance</Stat.Label>
                                         <Stat.ValueText alignItems="baseline">
-                                            {monthStats.distance.toFixed(1)} <Stat.ValueUnit>km</Stat.ValueUnit>
+                                            {fmtNumber(monthStats.distance, 1)} <Stat.ValueUnit>km</Stat.ValueUnit>
                                         </Stat.ValueText>
                                     </Stat.Root>
-                                    <Stat.Root borderWidth="1px" rounded="md" p={3}>
-                                        <Stat.Label>Total moving time</Stat.Label>
+                                    <Stat.Root borderWidth="1px" rounded="lg" p={3}>
+                                        <Stat.Label>Moving time</Stat.Label>
                                         <Stat.ValueText alignItems="baseline">
-                                            {secondsToHHMM(monthStats.movingTime).split(':')[0]}<Stat.ValueUnit>hr</Stat.ValueUnit>
-                                            {secondsToHHMM(monthStats.movingTime).split(':')[1]}<Stat.ValueUnit>min</Stat.ValueUnit>
+                                            {splitDuration(monthStats.movingTime).hours}<Stat.ValueUnit>h</Stat.ValueUnit>{" "}
+                                            {splitDuration(monthStats.movingTime).minutes}<Stat.ValueUnit>min</Stat.ValueUnit>
                                         </Stat.ValueText>
                                     </Stat.Root>
                                     {monthStats.calories > 0 && (
-                                        <Stat.Root borderWidth="1px" rounded="md" p={3}>
-                                            <Stat.Label>Total calories</Stat.Label>
+                                        <Stat.Root borderWidth="1px" rounded="lg" p={3}>
+                                            <Stat.Label>Calories</Stat.Label>
                                             <Stat.ValueText alignItems="baseline">
-                                                {monthStats.calories}<Stat.ValueUnit>kcal</Stat.ValueUnit>
+                                                {fmtNumber(monthStats.calories)} <Stat.ValueUnit>kcal</Stat.ValueUnit>
                                             </Stat.ValueText>
                                         </Stat.Root>
                                     )}
@@ -240,35 +248,43 @@ const CalendarDialog = ({ fileUploadLoader, importLoader, open, onOpenChange }) 
                                                                 borderColor="border"
                                                                 pt={i > 0 ? 2 : 0}
                                                             >
-                                                                <Text
+                                                                <Box
+                                                                    as="button"
+                                                                    type="button"
+                                                                    display="block"
+                                                                    maxW="100%"
+                                                                    textAlign="start"
                                                                     fontSize="sm"
                                                                     fontWeight="semibold"
+                                                                    color="teal.fg"
+                                                                    _hover={{ textDecoration: "underline" }}
                                                                     mb={1}
                                                                     overflow="hidden"
                                                                     textOverflow="ellipsis"
                                                                     whiteSpace="nowrap"
+                                                                    onClick={(e) => { e.stopPropagation(); onOpenRoute?.(route); }}
                                                                 >
                                                                     {route.routeName}
-                                                                </Text>
+                                                                </Box>
                                                                 <VStack align="start" gap={0.5}>
                                                                     {route.summary.totalDistance != null && (
                                                                         <Text fontSize="xs" color="fg.muted">
-                                                                            Distance: {route.summary.totalDistance.toFixed(1)} km
+                                                                            Distance: {fmtNumber(route.summary.totalDistance, 1)} km
                                                                         </Text>
                                                                     )}
                                                                     {route.summary.totalMovingTime != null && (
                                                                         <Text fontSize="xs" color="fg.muted">
-                                                                            Moving Time: {secondsToHHMM(route.summary.totalMovingTime)}
+                                                                            Moving time: {fmtClock(route.summary.totalMovingTime)} h
                                                                         </Text>
                                                                     )}
-                                                                    {route.summary.avgSpeed != null && (
+                                                                    {route.summary.avgSpeed > 0 && (
                                                                         <Text fontSize="xs" color="fg.muted">
-                                                                            Avg Speed: {route.summary.avgSpeed.toFixed(1)} km/h
+                                                                            Avg speed: {fmtNumber(route.summary.avgSpeed, 1)} km/h
                                                                         </Text>
                                                                     )}
-                                                                    {route.summary.totalCalories != null && (
+                                                                    {route.summary.totalCalories > 0 && (
                                                                         <Text fontSize="xs" color="fg.muted">
-                                                                            Calories: {route.summary.totalCalories} kcal
+                                                                            Calories: {fmtNumber(route.summary.totalCalories)} kcal
                                                                         </Text>
                                                                     )}
                                                                 </VStack>
@@ -282,9 +298,6 @@ const CalendarDialog = ({ fileUploadLoader, importLoader, open, onOpenChange }) 
                                 })}
                             </Grid>
                         </Dialog.Body>
-                        <Dialog.CloseTrigger asChild>
-                            <CloseButton size="lg" />
-                        </Dialog.CloseTrigger>
                     </Dialog.Content>
                 </Dialog.Positioner>
             </Portal>

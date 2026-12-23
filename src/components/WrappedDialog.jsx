@@ -623,7 +623,6 @@ const WrappedDialog = ({ routes, open, onOpenChange }) => {
             onOpenChange={handleOpenChange}
             initialFocusEl={() => frameRef.current}
         >
-            <Dialog.Backdrop />
             <Portal>
                 <Dialog.Positioner>
                     <DarkMode>

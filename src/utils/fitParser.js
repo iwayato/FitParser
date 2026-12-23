@@ -46,6 +46,36 @@ export async function parseFitFile(file) {
 const KM_TO_M = 1000;
 
 const pick = (...values) => values.find(v => v !== undefined && v !== null);
+
+// Physiology settings from the device are uint fields: invalid values come back
+// as 0 or the type's max (255/65535), so only plausible ranges are kept
+const inRange = (min, max) => (v) => (typeof v === 'number' && v >= min && v <= max ? v : undefined);
+const validMaxHr = inRange(120, 230);
+const validRestingHr = inRange(30, 110);
+const validFtp = inRange(50, 600);
+
+/**
+ * Heart rate and power settings the athlete configured on the device (Garmin
+ * and others write them as zones_target and user_profile). They are far more
+ * reliable than the highest HR recorded in a few rides.
+ */
+function deviceSettings(data) {
+    const zones = data.zones_target || {};
+    const user = data.user_profile || {};
+    return {
+        deviceMaxHeartRate: pick(
+            validMaxHr(zones.max_heart_rate),
+            validMaxHr(user.default_max_biking_heart_rate),
+            validMaxHr(user.default_max_heart_rate),
+        ),
+        deviceThresholdHeartRate: validMaxHr(zones.threshold_heart_rate),
+        deviceRestingHeartRate: validRestingHr(user.resting_heart_rate),
+        deviceFtp: validFtp(zones.functional_threshold_power),
+    };
+}
+
+/** Drop undefined fields so they don't clutter storage. */
+const compact = (obj) => Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
 const toMeters = (km) => (km === undefined || km === null ? undefined : Math.round(km * KM_TO_M * 10) / 10);
 
 /**
@@ -98,7 +128,8 @@ export function structureFitData(data) {
         aerobicTrainingEffect: session.total_training_effect,
         anaerobicTrainingEffect: session.total_anaerobic_effect,
         // Rider weight from the device's user profile (kg), used to estimate power
-        riderWeight: data.user_profile?.weight
+        riderWeight: data.user_profile?.weight,
+        ...compact(deviceSettings(data)),
     };
 
     const laps = (data.laps || []).map(lap => ({

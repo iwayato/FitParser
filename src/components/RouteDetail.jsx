@@ -12,7 +12,7 @@ import {
 import Map from "./Map";
 import { SegmentedControl } from "./ui/segmented-control";
 import { getChartSeries } from "../utils/fitParser";
-import { secondsToHHMM } from "../utils/otherParsers";
+import { fmtNumber, fmtClock } from "../utils/format";
 import {
     estimatePower,
     canEstimatePower,
@@ -49,13 +49,16 @@ const has = (value) => value !== undefined && value !== null && value > 0;
 
 const buildStats = (summary, estimate, riderWeight) => {
     const stats = [
-        { label: 'Distance', value: round(summary.totalDistance, 2), unit: 'km' },
-        { label: 'Moving time', value: secondsToHHMM(summary.totalMovingTime), unit: 'h' },
+        { label: 'Distance', value: fmtNumber(summary.totalDistance, 1), unit: 'km' },
+        { label: 'Moving time', value: fmtClock(summary.totalMovingTime), unit: 'h' },
     ];
-    if (has(summary.avgSpeed)) stats.push({ label: 'Avg speed', value: round(summary.avgSpeed, 1), unit: 'km/h' });
-    if (has(summary.maxSpeed)) stats.push({ label: 'Max speed', value: round(summary.maxSpeed, 1), unit: 'km/h' });
-    if (has(summary.totalAscent)) stats.push({ label: 'Ascent', value: round(summary.totalAscent), unit: 'm' });
-    if (has(summary.totalDescent)) stats.push({ label: 'Descent', value: round(summary.totalDescent), unit: 'm' });
+    if (has(summary.totalTime) && summary.totalTime - summary.totalMovingTime >= 60) {
+        stats.push({ label: 'Elapsed', value: fmtClock(summary.totalTime), unit: 'h' });
+    }
+    if (has(summary.avgSpeed)) stats.push({ label: 'Avg speed', value: fmtNumber(summary.avgSpeed, 1), unit: 'km/h' });
+    if (has(summary.maxSpeed)) stats.push({ label: 'Max speed', value: fmtNumber(summary.maxSpeed, 1), unit: 'km/h' });
+    if (has(summary.totalAscent)) stats.push({ label: 'Ascent', value: fmtNumber(summary.totalAscent), unit: 'm' });
+    if (has(summary.totalDescent)) stats.push({ label: 'Descent', value: fmtNumber(summary.totalDescent), unit: 'm' });
     if (has(summary.avgHeartRate)) {
         stats.push({
             label: 'Heart rate (avg / max)',
@@ -79,12 +82,12 @@ const buildStats = (summary, estimate, riderWeight) => {
         });
         stats.push({ label: 'Est. W/kg', value: `~${round(estimate.avgPower / riderWeight, 1)}`, unit: 'W/kg' });
     }
-    if (has(summary.totalCalories)) stats.push({ label: 'Calories', value: round(summary.totalCalories), unit: 'kcal' });
+    if (has(summary.totalCalories)) stats.push({ label: 'Calories', value: fmtNumber(summary.totalCalories), unit: 'kcal' });
     if (summary.avgTemperature != null) stats.push({ label: 'Avg temp', value: summary.avgTemperature, unit: '°C' });
     if (has(summary.aerobicTrainingEffect)) {
         stats.push({
             label: 'Training effect (aer / anaer)',
-            value: `${summary.aerobicTrainingEffect} / ${summary.anaerobicTrainingEffect ?? '–'}`,
+            value: `${fmtNumber(summary.aerobicTrainingEffect, 1)} / ${summary.anaerobicTrainingEffect != null ? fmtNumber(summary.anaerobicTrainingEffect, 1) : '–'}`,
             unit: '',
         });
     }
@@ -157,7 +160,7 @@ const RouteDetail = ({ route }) => {
                 ))}
             </HStack>
 
-            <Box flex="1" minH="250px">
+            <Box flex="1" minH="250px" rounded={{ base: 'none', md: 'lg' }} overflow="hidden" borderWidth={{ base: 0, md: '1px' }}>
                 <Map
                     points={latLngs}
                     highlight={hoverPoint ? [hoverPoint.lat, hoverPoint.lng] : null}
@@ -177,7 +180,7 @@ const RouteDetail = ({ route }) => {
                         </Box>
                     )}
                     <Box h={{ base: '150px', md: '200px' }}>
-                        <ResponsiveContainer>
+                        <ResponsiveContainer initialDimension={{ width: 1, height: 1 }}>
                             <AreaChart
                                 data={series}
                                 margin={{ top: 5, right: 10, left: 0, bottom: 0 }}
@@ -190,7 +193,7 @@ const RouteDetail = ({ route }) => {
                                         <stop offset="100%" stopColor={active.color} stopOpacity={0.05} />
                                     </linearGradient>
                                 </defs>
-                                <CartesianGrid strokeDasharray="3 3" opacity={0.3} />
+                                <CartesianGrid strokeDasharray="3 3" stroke="var(--chakra-colors-border)" vertical={false} />
                                 <XAxis
                                     dataKey="distance"
                                     type="number"
@@ -198,15 +201,21 @@ const RouteDetail = ({ route }) => {
                                     tickFormatter={(v) => `${round(v, 1)}`}
                                     unit=" km"
                                     fontSize={12}
+                                    tick={{ fill: 'var(--chakra-colors-fg-muted)' }}
+                                    stroke="var(--chakra-colors-border)"
                                 />
                                 <YAxis
                                     domain={active.value === 'altitude' ? ['dataMin - 10', 'dataMax + 10'] : ['auto', 'auto']}
                                     tickFormatter={(v) => `${round(v)}`}
                                     width={45}
                                     fontSize={12}
+                                    tick={{ fill: 'var(--chakra-colors-fg-muted)' }}
+                                    stroke="var(--chakra-colors-border)"
                                 />
                                 <Tooltip
-                                    labelStyle={{ color: 'black' }}
+                                    contentStyle={{ background: 'var(--chakra-colors-bg-panel)', border: '1px solid var(--chakra-colors-border)', borderRadius: 8, fontSize: 12 }}
+                                    labelStyle={{ color: 'var(--chakra-colors-fg-muted)' }}
+                                    itemStyle={{ color: 'var(--chakra-colors-fg)' }}
                                     labelFormatter={(v) => `${round(v, 2)} km`}
                                     formatter={(value) => [`${value} ${active.unit}`, active.label]}
                                 />
@@ -224,7 +233,7 @@ const RouteDetail = ({ route }) => {
                         </ResponsiveContainer>
                     </Box>
                     {active.value === 'estPower' ? (
-                        <HStack gap={3} flexWrap="wrap" fontSize="xs" color="gray.500">
+                        <HStack gap={3} flexWrap="wrap" fontSize="xs" color="fg.muted">
                             <HStack gap={1}>
                                 <Text>Rider</Text>
                                 <Input
@@ -253,7 +262,7 @@ const RouteDetail = ({ route }) => {
                             </Text>
                         </HStack>
                     ) : (
-                        <Text fontSize="xs" color="gray.500" display={{ base: 'none', md: 'block' }}>
+                        <Text fontSize="xs" color="fg.muted" display={{ base: 'none', md: 'block' }}>
                             Hover the chart to see where you were on the map.
                         </Text>
                     )}

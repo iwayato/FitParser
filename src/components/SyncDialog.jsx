@@ -6,21 +6,8 @@ import {
 import QRCode from "qrcode";
 import jsQR from "jsqr";
 import { LuSmartphone, LuLaptop, LuCheck, LuRefreshCw } from "react-icons/lu";
-import routeStorage from "../utils/routeStorage";
+import routeStorage, { routeKey, sanitizeRoute } from "../utils/routeStorage";
 import { createOffer, applyAnswer, createAnswer, sendData } from "../utils/webrtcSync";
-
-// Stable identity for a route, used to dedupe during sync. startTime alone can
-// be missing or (rarely) collide, so pair it with the rounded distance. Both
-// devices run the same deployed version, so the key format only needs to match
-// between the two ends of a single sync. Routes edited by the user keep their
-// original identity in `originalSummary`, so corrections don't cause duplicates.
-function routeKey(route) {
-    const summary = route?.originalSummary ?? route?.summary;
-    const st = summary?.startTime;
-    const ts = st ? new Date(st).toISOString() : "";
-    const meters = Math.round((summary?.totalDistance || 0) * 1000);
-    return `${ts}|${meters}`;
-}
 
 const STEP = {
     SELECT_ROLE: "select_role",
@@ -263,23 +250,35 @@ export default function SyncDialog({ open, onClose, onSyncDone }) {
                     };
                     let pendingChunks = null; // { total, parts[] } for large routes
                     const saveRoute = async (data) => {
-                        await routeStorage.saveRoute(data, data.routeName || "Route");
+                        // Data from another device is validated like a backup file
+                        const route = sanitizeRoute(data);
+                        if (!route) throw new Error("received a route that is not valid");
+                        await routeStorage.saveRoute(route, route.routeName);
                         received++;
                         setSyncProgress({ sent: received, total });
                         setStatusText(`Receiving routes... ${received}/${total}`);
                     };
-                    channel.onmessage = async (ev) => {
+                    // Messages are handled one at a time: saving is async, and "done" must
+                    // not be processed (count + reload) before the last route is stored
+                    let queue = Promise.resolve();
+                    channel.onmessage = (ev) => {
+                        queue = queue.then(() => handleMessage(ev));
+                    };
+                    const handleMessage = async (ev) => {
                         try {
                             const msg = JSON.parse(ev.data);
                             if (msg.type === "total") {
-                                total = msg.count;
+                                total = Math.max(0, Math.floor(Number(msg.count)) || 0);
                                 setSyncProgress({ sent: 0, total });
                                 setStatusText(total === 0 ? "No new routes." : `Receiving ${total} route(s)...`);
                             } else if (msg.type === "route") {
                                 await saveRoute(msg.data);
                             } else if (msg.type === "route-begin") {
+                                // ≤ 2000 chunks of 128 KB (256 MB): far above any real ride
+                                if (!Number.isInteger(msg.chunks) || msg.chunks < 1 || msg.chunks > 2000) throw new Error("invalid route size");
                                 pendingChunks = { total: msg.chunks, parts: new Array(msg.chunks) };
                             } else if (msg.type === "route-part") {
+                                if (!pendingChunks || !Number.isInteger(msg.i) || msg.i < 0 || msg.i >= pendingChunks.total || typeof msg.d !== "string") throw new Error("unexpected route part");
                                 pendingChunks.parts[msg.i] = msg.d;
                                 const filled = pendingChunks.parts.filter(p => p !== undefined).length;
                                 if (filled === pendingChunks.total) {

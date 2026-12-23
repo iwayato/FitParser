@@ -15,20 +15,6 @@ const BG_DARK = '#0d1117';
 const BG_LIGHT = '#161b22';
 const DIVIDER = '#30363d';
 
-function drawRoundRect(ctx, x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + w - r, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-    ctx.lineTo(x + w, y + h - r);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-    ctx.lineTo(x + r, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-    ctx.lineTo(x, y + r);
-    ctx.quadraticCurveTo(x, y, x + r, y);
-    ctx.closePath();
-}
-
 function truncateText(ctx, text, maxWidth) {
     if (ctx.measureText(text).width <= maxWidth) return text;
     let truncated = text;
@@ -255,7 +241,7 @@ export async function shareRouteImage(route) {
     const blob = await blobPromise;
 
     // Fallback: download the image
-    const safeName = (route.routeName || 'route').replace(/[^a-z0-9_\-]/gi, '_');
+    const safeName = (route.routeName || 'route').replace(/[^a-z0-9_-]/gi, '_');
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
