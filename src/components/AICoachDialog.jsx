@@ -17,12 +17,13 @@ import {
     IconButton,
     Code,
     useBreakpointValue,
+    Tabs,
 } from "@chakra-ui/react";
 import { useState, useEffect, useRef } from "react";
 import {
     LuBrain, LuUserCog, LuTriangleAlert, LuGauge, LuBatteryCharging, LuTrendingUp,
     LuCalendarDays, LuTarget, LuInfo, LuRefreshCw, LuHeartPulse, LuCpu,
-    LuCircleCheck, LuCircleAlert, LuCircleX, LuClipboardList, LuServer, LuSparkles, LuPanelRightClose, LuPanelRightOpen, LuMessagesSquare,
+    LuCircleCheck, LuCircleAlert, LuCircleX, LuClipboardList, LuServer, LuSparkles, LuPanelRightClose, LuPanelRightOpen, LuMessagesSquare, LuLayoutDashboard,
 } from "react-icons/lu";
 import {
     buildCoachRequest,
@@ -322,6 +323,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
     const [provider, setProvider] = useState(null); // { name, model, note? }
     const [profile, setProfile] = useState(loadProfile);
     const [view, setView] = useState("analysis"); // analysis | profile | ollama
+    const [tab, setTab] = useState("summary"); // summary (rule-based metrics) | coach (AI analysis)
     const [ollamaSettings, setOllamaSettings] = useState(loadOllamaSettings);
     // Chat about the analysis: [{ role, content, stopped? }]; streaming = reply being written
     const [chat, setChat] = useState([]);
@@ -386,6 +388,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         setProvider(null);
         requestRef.current = null;
         preparedRoutesRef.current = routes;
+        setTab("summary");
         const request = buildCoachRequest(routes, { profile: currentProfile });
         setMetrics(request?.metrics ?? null);
         if (!request) {
@@ -411,6 +414,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         setFixingPlan(false);
         setPlanFallback(false);
         resetChat();
+        setTab("coach");
         let usingWebLLM = false;
 
         try {
@@ -616,6 +620,21 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         : phase === "ready" || phase === "idle"
             ? "Pide el análisis del coach con “Analizar con IA” y luego conversa con él sobre tus datos."
             : "Podrás conversar con el coach cuando termine el análisis.";
+    const errorCard = phase === "error" && (
+        <Card borderColor="red.muted" bg="red.subtle">
+            <HStack gap={2} color="red.fg" justify="space-between" wrap="wrap">
+                <HStack gap={2}>
+                    <LuTriangleAlert />
+                    <Text fontSize="sm">{errorMsg}</Text>
+                </HStack>
+                {metrics && (
+                    <Button size="xs" variant="outline" onClick={() => runAnalysis()}>
+                        <LuRefreshCw /> Reintentar
+                    </Button>
+                )}
+            </HStack>
+        </Card>
+    );
     const canChat = phase === "done" && Boolean(requestRef.current) && (Object.keys(sections).length > 0 || Boolean(rawText));
 
     return (
@@ -653,6 +672,27 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
 
                     <Dialog.Body p={0} flex="1" minH={0} display="flex" overflow="hidden">
                         <Flex direction="column" flex="1" minW={0}>
+                            {view === "analysis" && metrics && (
+                                <Box borderBottomWidth="1px" px={6}>
+                                    <Tabs.Root
+                                        value={tab}
+                                        onValueChange={(e) => { setTab(e.value); bodyRef.current?.scrollTo({ top: 0 }); }}
+                                        variant="line"
+                                        colorPalette="purple"
+                                        size="sm"
+                                        maxW="3xl"
+                                        mx="auto"
+                                    >
+                                        <Tabs.List borderBottomWidth={0}>
+                                            <Tabs.Trigger value="summary"><LuLayoutDashboard /> Resumen</Tabs.Trigger>
+                                            <Tabs.Trigger value="coach">
+                                                <LuSparkles /> Análisis del coach
+                                                {(phase === "loading" || phase === "analyzing") && <Spinner size="xs" />}
+                                            </Tabs.Trigger>
+                                        </Tabs.List>
+                                    </Tabs.Root>
+                                </Box>
+                            )}
                             <Box ref={bodyRef} flex="1" overflowY="auto" px={6} py={5}>
                                 <Box maxW="3xl" mx="auto">
                                     {view === "profile" ? (
@@ -667,17 +707,40 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                             onSave={handleSaveOllama}
                                             onCancel={() => setView("analysis")}
                                         />
-                                    ) : (
+                                    ) : tab === "summary" || !metrics ? (
+                                        // Rule-based metrics: instant, no model
                                         <VStack align="stretch" gap={4}>
                                             {metrics && <RecoveryCard recovery={metrics.recovery} today={metrics.today} last={metrics.last} />}
                                             {metrics && <MetricsGrid m={metrics} />}
+                                            {metrics && split && phase !== "error" && (
+                                                <HStack justify="space-between" gap={3} p={3} rounded="md" borderWidth="1px" borderColor="purple.muted" bg="purple.subtle" wrap="wrap">
+                                                    <Text fontSize="sm">
+                                                        {phase === "ready"
+                                                            ? "La IA puede explicarte estas métricas y proponerte un plan para las próximas 2 semanas."
+                                                            : phase === "done" ? "El análisis del coach está listo." : "El coach está analizando tus datos…"}
+                                                    </Text>
+                                                    <Button size="xs" colorPalette="purple" variant={phase === "ready" ? "solid" : "outline"} onClick={() => setTab("coach")}>
+                                                        <LuSparkles /> {phase === "ready" ? "Ir al análisis" : "Ver análisis"}
+                                                    </Button>
+                                                </HStack>
+                                            )}
+                                            {requirements && (
+                                                <RequirementsCard requirements={requirements} showHrCta={showHrCta} onEditProfile={() => setView("profile")} />
+                                            )}
 
+                                            {!metrics && errorCard}
+                                            {phase === "idle" && (
+                                                <VStack gap={3}>
+                                                    <Skeleton h="120px" w="full" rounded="lg" />
+                                                    <Skeleton h="70px" w="full" rounded="lg" />
+                                                </VStack>
+                                            )}
+                                        </VStack>
+                                    ) : (
+                                        // AI analysis and everything about it
+                                        <VStack align="stretch" gap={4}>
                                             {phase === "ready" && (
                                                 <Card borderColor="purple.muted">
-                                                    <HStack gap={2} mb={1}>
-                                                        <Box color="purple.fg"><LuSparkles /></Box>
-                                                        <Text fontWeight="semibold">Análisis del coach</Text>
-                                                    </HStack>
                                                     <Text fontSize="sm" color="fg.muted" mb={3}>
                                                         La IA revisa estas métricas y te explica tu carga, tu recuperación y tu tendencia, con un plan para las
                                                         próximas 2 semanas. Después puedes conversar con el coach sobre el análisis.
@@ -691,10 +754,6 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                                         onSettings={() => setView("ollama")}
                                                     />
                                                 </Card>
-                                            )}
-
-                                            {requirements && (
-                                                <RequirementsCard requirements={requirements} showHrCta={showHrCta} onEditProfile={() => setView("profile")} />
                                             )}
 
                                             {phase === "loading" && (
@@ -719,8 +778,8 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
 
                                             {showSections && (
                                                 <VStack align="stretch" gap={3}>
-                                                    <HStack justify="space-between">
-                                                        <Text fontWeight="semibold">Análisis del coach</Text>
+                                                    {/* The tab already names the section: only the status or the re-run button */}
+                                                    <HStack justify="flex-end" minH="6">
                                                         {phase === "analyzing" && (
                                                             <HStack gap={2} fontSize="xs" color="fg.muted">
                                                                 <Spinner size="xs" />
@@ -796,35 +855,14 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                                 </Box>
                                             )}
 
-                                            {phase === "error" && (
-                                                <Card borderColor="red.muted" bg="red.subtle">
-                                                    <HStack gap={2} color="red.fg" justify="space-between" wrap="wrap">
-                                                        <HStack gap={2}>
-                                                            <LuTriangleAlert />
-                                                            <Text fontSize="sm">{errorMsg}</Text>
-                                                        </HStack>
-                                                        {metrics && (
-                                                            <Button size="xs" variant="outline" onClick={() => runAnalysis()}>
-                                                                <LuRefreshCw /> Reintentar
-                                                            </Button>
-                                                        )}
-                                                    </HStack>
-                                                </Card>
-                                            )}
-
-                                            {phase === "idle" && (
-                                                <VStack gap={3}>
-                                                    <Skeleton h="120px" w="full" rounded="lg" />
-                                                    <Skeleton h="70px" w="full" rounded="lg" />
-                                                </VStack>
-                                            )}
+                                            {errorCard}
                                         </VStack>
                                     )}
                                 </Box>
                             </Box>
 
                             {/* Narrow screens: chat box, or the analyze button, always at hand */}
-                            {view === "analysis" && !split && (canChat || phase === "ready") && (
+                            {view === "analysis" && !split && ((canChat && tab === "coach") || phase === "ready") && (
                                 <Box borderTopWidth="1px" px={6} py={3}>
                                     <HStack w="full" maxW="3xl" mx="auto" gap={2} align="end">
                                         {phase === "ready" ? (
