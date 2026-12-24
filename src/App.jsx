@@ -21,7 +21,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { isSameMonth } from "date-fns";
 import {
     LuChartLine, LuCalendar, LuBrain, LuUpload, LuDownload, LuRefreshCw, LuSparkles, LuBike, LuDatabase, LuSearchX,
-    LuArrowDownWideNarrow, LuArrowUpNarrowWide, LuFileUp,
+    LuArrowDownWideNarrow, LuArrowUpNarrowWide, LuFileUp, LuFileSpreadsheet, LuFileText,
 } from "react-icons/lu";
 import { CiImport } from "react-icons/ci";
 import { IoSearch } from "react-icons/io5";
@@ -32,6 +32,7 @@ import { parseFitFile } from "./utils/fitParser";
 import { shareRouteImage } from "./utils/routeImageGenerator";
 import routeStorage, { routeKey } from "./utils/routeStorage";
 import { sortValue, COLUMNS } from "./utils/routeColumns";
+import { exportTableExcel, exportTablePdf } from "./utils/tableExport";
 import { fmtNumber, fmtDate, splitDuration } from "./utils/format";
 import RouteList from "./components/RouteList";
 import RouteDetailDialog from "./components/RouteDetailDialog";
@@ -329,6 +330,21 @@ const App = () => {
         }
     };
 
+    // What the table shows: the routes matching the search, in the current order
+    const handleExportTable = async (exportTable) => {
+        setExporting(true);
+        try {
+            await exportTable(visibleRoutes, query.trim());
+        }
+        catch (error) {
+            console.error(error);
+            toaster.create({ title: "Could not export the table", description: errorText(error), type: "error", closable: true });
+        }
+        finally {
+            setExporting(false);
+        }
+    };
+
     const handleImportRoutes = async (file) => {
         setImporting(true);
         try {
@@ -412,6 +428,12 @@ const App = () => {
                             </Button>
                         </MenuTrigger>
                         <MenuContent>
+                            <MenuItem value="export-excel" disabled={!visibleRoutes.length} onClick={() => handleExportTable(exportTableExcel)}>
+                                <LuFileSpreadsheet /> Export table to Excel (.xlsx)
+                            </MenuItem>
+                            <MenuItem value="export-pdf" disabled={!visibleRoutes.length} onClick={() => handleExportTable(exportTablePdf)}>
+                                <LuFileText /> Export table to PDF
+                            </MenuItem>
                             <MenuItem value="export" disabled={!hasRoutes} onClick={handleExportRoutes}>
                                 <LuDownload /> Export backup (.json)
                             </MenuItem>

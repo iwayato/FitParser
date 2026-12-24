@@ -69,6 +69,7 @@ Plug your GPS into your laptop, open the app, upload the `.fit` files (or drag a
 - Handles large routes automatically via chunked transfer
 
 **Data management**
+- Export the table to Excel (`.xlsx`) or PDF, with your current search and sort order
 - Export all routes to a `.json` backup file
 - Import from a previous backup
 - Share any route as an image, drawn over a real map
@@ -93,6 +94,7 @@ The AI Coach sends your training data only to the Ollama server you configure, w
 - Leaflet (maps)
 - [fit-file-parser](https://github.com/jimmykane/fit-parser)
 - Recharts (charts)
+- write-excel-file and jsPDF (table export)
 - Ollama (local AI) and [WebLLM](https://webllm.mlc.ai/) (in-browser AI)
 
 ## Run locally
