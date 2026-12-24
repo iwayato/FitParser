@@ -22,14 +22,36 @@ const server = await createServer({ server: { middlewareMode: true }, appType: '
 let failed = 0;
 
 try {
-    const { buildCoachRequest, RESPONSE_SCHEMA, findUnverifiedNumbers, findExampleLeaks, sectionsToMarkdown, SECTIONS, analyzeWithPlanCheck } =
+    const { buildCoachRequest, RESPONSE_SCHEMA, findUnverifiedNumbers, findExampleLeaks, sectionsToMarkdown, SECTIONS, analyzeWithPlanCheck, rulePlanText } =
         await server.ssrLoadModule('/src/utils/trainingAnalyzer.js');
+    const rulePlanTextFor = (req) => rulePlanText(req.metrics.plan);
     const { detectOllama, streamOllamaChat } = await server.ssrLoadModule('/src/utils/ollamaClient.js');
 
     if (useLLM) {
         const ollama = await detectOllama();
         if (!ollama.available) throw new Error(`Ollama ${ollama.reason}`);
         console.log(`Modelo: ${ollama.model}\n`);
+    }
+
+    // Leak guard without a model: a fake model that keeps citing the example's goal
+    if (!only) {
+        const sc = SCENARIOS.find(s => s.id === 'dias-rango');
+        const req = buildCoachRequest(sc.routes, { profile: sc.profile, now: NOW });
+        const leaky = {
+            carga: 'Tu carga está en línea con tu base.', recuperacion: 'Puedes entrenar hoy.', tendencia: 'El volumen sube.',
+            plan: rulePlanTextFor(req), enfoque: 'Suma una sesión intensa por semana. Así llegarás mejor a la subida.',
+        };
+        let calls = 0;
+        const fake = async () => { calls++; return JSON.stringify(leaky); };
+        const { sections, leakRetried } = await analyzeWithPlanCheck(req, fake);
+        const fails = [];
+        if (!leakRetried || calls !== 2) fails.push(`esperaba un segundo intento, hubo ${calls} llamadas`);
+        if (findExampleLeaks(sections, req.facts).length) fails.push(`la respuesta final aún menciona un objetivo: ${sections.enfoque}`);
+        if (sections.enfoque !== 'Suma una sesión intensa por semana.') fails.push(`esperaba quitar solo la frase con "la subida", quedó: ${sections.enfoque}`);
+        console.log('━━ filtro de objetivo inventado (sin modelo)');
+        if (fails.length) { failed++; fails.forEach(f => console.log(`   ✗ ${f}`)); }
+        else console.log('   ✓ ok');
+        console.log();
     }
 
     for (const sc of SCENARIOS.filter(s => !only || s.id === only)) {
@@ -45,7 +67,10 @@ try {
             const t0 = Date.now();
             const { sections, planIssues, planRetried, planFallback } = await analyzeWithPlanCheck(
                 req, (messages) => streamOllamaChat(messages, { format: RESPONSE_SCHEMA }),
-                { onRetry: (issues) => console.log(`   primer plan: ${issues.join('; ')}`) });
+                {
+                    onRetry: (issues) => console.log(`   primer plan: ${issues.join('; ')}`),
+                    onLeakRetry: (leaks) => console.log(`   primera respuesta copió el ejemplo o inventó un objetivo: ${leaks.join(', ')}`),
+                });
             const secs = ((Date.now() - t0) / 1000).toFixed(1);
             if (!Object.keys(sections).length) fails.push('respuesta no es JSON válido');
             if (planRetried) console.log(`   plan corregido en un segundo intento${planFallback ? ' (sin éxito: se usó el plan de las reglas)' : ''}`);

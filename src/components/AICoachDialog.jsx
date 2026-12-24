@@ -38,6 +38,8 @@ import {
     applyTodayGuard,
 } from "../utils/trainingAnalyzer";
 import { dataRequirements } from "../utils/dataRequirements";
+import { plannerStart, assignDays, parseTrainingDays, loadWeekEdits, weekPlanText, weekLabel } from "../utils/weekPlanner";
+import WeekPlanner from "./WeekPlanner";
 import { detectOllama, streamOllamaChat, loadOllamaSettings, saveOllamaSettings, unloadOllamaModel } from "../utils/ollamaClient";
 import { loadProfile, saveProfile, isProfileEmpty } from "../utils/coachProfile";
 import CoachProfileForm from "./CoachProfileForm";
@@ -311,6 +313,41 @@ const OllamaNotice = ({ settings, status, onAnalyze, onBrowser, onRecheck, onSet
     );
 };
 
+/**
+ * The 7 days after the analysis and the sessions they get: the coach's week 1
+ * (which starts on the analysis day) without the session the "today" card
+ * already prescribes for the analysis day.
+ */
+function plannerFor(metrics) {
+    const start = plannerStart(metrics.now);
+    const t = metrics.today;
+    let split = metrics.plan.week1Split;
+    let taken = null;
+    // "descanso o muy suave" is optional and not one of the plan's sessions
+    if (t && !t.done && t.kind !== "descanso" && metrics.recovery?.decision !== "descanso o muy suave") {
+        const i = split.findIndex(s => s.kind === t.kind);
+        if (i >= 0 && split.length > 1) {
+            taken = split[i];
+            split = split.filter((_, j) => j !== i);
+        }
+    }
+    const hours = split.reduce((sum, s) => sum + s.hours, 0);
+    // Remount the planner (and drop moved days) when the days or the split change
+    const key = `${start.toISOString()}|${split.map(s => s.kind + s.hours).join(",")}`;
+    return { start, split, hours, taken, before: taken?.kind ?? null, key };
+}
+
+/** The planner's days: the ones the athlete moved, else the suggested ones. */
+const plannerDays = (planner, profile) =>
+    loadWeekEdits(planner.start, planner.split) ??
+    assignDays(planner.split, parseTrainingDays(profile.trainingDays), { start: planner.start, before: planner.before });
+
+/** "Semana 2 (6 h): …" from the analysis' plan section, without the label. */
+function coachWeekText(planText, n) {
+    const part = (planText || "").split(/\s+(?=Semana \d)/).find(t => t.startsWith(`Semana ${n}`));
+    return part ? part.replace(/^Semana \d+\s*(\([^)]*\))?\s*:?\s*/, "").trim() || null : null;
+}
+
 const AICoachDialog = ({ routes, open, onOpenChange }) => {
     const [phase, setPhase] = useState("idle"); // idle | ready (metrics only) | loading | analyzing | done | error
     const [progress, setProgress] = useState(0);
@@ -323,7 +360,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
     const [provider, setProvider] = useState(null); // { name, model, note? }
     const [profile, setProfile] = useState(loadProfile);
     const [view, setView] = useState("analysis"); // analysis | profile | ollama
-    const [tab, setTab] = useState("summary"); // summary (rule-based metrics) | coach (AI analysis)
+    const [tab, setTab] = useState("summary"); // summary (rule-based metrics) | coach (AI analysis) | planner (next week)
     const [ollamaSettings, setOllamaSettings] = useState(loadOllamaSettings);
     // Chat about the analysis: [{ role, content, stopped? }]; streaming = reply being written
     const [chat, setChat] = useState([]);
@@ -339,7 +376,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
     const preparedRoutesRef = useRef(null); // routes the metrics on screen were computed from
     const [unverified, setUnverified] = useState([]);
     const [planIssues, setPlanIssues] = useState([]);
-    const [fixingPlan, setFixingPlan] = useState(false);
+    const [fixingPlan, setFixingPlan] = useState(false); // false | text shown while the model is asked to fix its answer
     const [planFallback, setPlanFallback] = useState(false);
     // Ollama reachability, checked when the coach opens: null while checking, else detectOllama's result
     const [ollamaStatus, setOllamaStatus] = useState(null);
@@ -459,7 +496,10 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                 const { sections: parsed, raw, planIssues: issues, planFallback: fallback } = await analyzeWithPlanCheck(
                     request,
                     (messages) => streamOllamaChat(messages, { format: RESPONSE_SCHEMA }),
-                    { onRetry: () => setFixingPlan(true) },
+                    {
+                        onRetry: () => setFixingPlan("Ajustando el plan..."),
+                        onLeakRetry: () => setFixingPlan("Revisando la respuesta..."),
+                    },
                 );
                 setPlanFallback(fallback);
                 finish(parsed, raw, issues);
@@ -538,7 +578,15 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         if (planFallback) notes.push("El plan del modelo no sumaba las horas indicadas; se reemplazó por el plan calculado por las reglas.");
         if (planIssues.length) notes.push(`El plan no cuadra con las pautas calculadas: ${planIssues.join("; ")}.`);
         if (unverified.length) notes.push(`Números que no aparecen en los datos (podrían ser inventados): ${unverified.map(u => `${u.value} (${u.section})`).join(", ")}.`);
-        const messages = buildChatMessages({ facts: requestRef.current.facts, sections, rawText, notes }, history);
+        const plannerNow = metrics?.plan && plannerFor(metrics);
+        const plannerWeekDays = plannerNow && plannerDays(plannerNow, profile);
+        const messages = buildChatMessages({
+            facts: requestRef.current.facts, sections, rawText, notes,
+            planner: plannerNow && {
+                label: weekLabel(plannerNow.start),
+                text: weekPlanText(plannerNow.start, plannerWeekDays, { hrMax: metrics.hrMaxReliable ? metrics.opts?.hrMax : null }),
+            },
+        }, history);
         let reply = "";
         let stopped = false;
         const onToken = (t) => { reply = t; setChatStreaming(t); };
@@ -613,6 +661,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
     }, [chatOpen]);
 
     const requirements = metrics ? dataRequirements(metrics) : null;
+    const planner = metrics?.plan && plannerFor(metrics);
     const showHrCta = Boolean(metrics && !metrics.hrMaxReliable && !profile.maxHeartRate);
     const showSections = phase === "analyzing" || phase === "done";
     const chatPlaceholder = phase === "error"
@@ -686,9 +735,13 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                         <Tabs.List borderBottomWidth={0}>
                                             <Tabs.Trigger value="summary"><LuLayoutDashboard /> Resumen</Tabs.Trigger>
                                             <Tabs.Trigger value="coach">
-                                                <LuSparkles /> Análisis del coach
+                                                <LuSparkles /> <Box as="span" display={{ base: "none", sm: "inline" }}>Análisis del coach</Box><Box as="span" display={{ base: "inline", sm: "none" }}>Análisis</Box>
                                                 {(phase === "loading" || phase === "analyzing") && <Spinner size="xs" />}
                                             </Tabs.Trigger>
+                                            {planner && (
+                                                <Tabs.Trigger value="planner"><LuCalendarDays /> <Box as="span" display={{ base: "none", sm: "inline" }}>Próximos </Box>7 días
+                                                </Tabs.Trigger>
+                                            )}
                                         </Tabs.List>
                                     </Tabs.Root>
                                 </Box>
@@ -706,6 +759,16 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                             settings={ollamaSettings}
                                             onSave={handleSaveOllama}
                                             onCancel={() => setView("analysis")}
+                                        />
+                                    ) : tab === "planner" && planner ? (
+                                        <WeekPlanner
+                                            key={planner.key}
+                                            plan={planner}
+                                            metrics={metrics}
+                                            routes={routes}
+                                            profile={profile}
+                                            coachText={phase === "done" ? coachWeekText(sections.plan, 1) : null}
+                                            onEditProfile={() => setView("profile")}
                                         />
                                     ) : tab === "summary" || !metrics ? (
                                         // Rule-based metrics: instant, no model
@@ -783,7 +846,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                                         {phase === "analyzing" && (
                                                             <HStack gap={2} fontSize="xs" color="fg.muted">
                                                                 <Spinner size="xs" />
-                                                                <Text>{fixingPlan ? "Ajustando el plan..." : "Analizando..."}</Text>
+                                                                <Text>{fixingPlan || "Analizando..."}</Text>
                                                             </HStack>
                                                         )}
                                                         {phase === "done" && (

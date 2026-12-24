@@ -58,7 +58,7 @@ function loadRequirement(m) {
         label: 'Intensidad para la carga',
         need: `FC (con FC máxima confiable) o potencia en al menos el ${pct(MIN_MEASURED_SHARE)} de las salidas de las últimas 8 semanas`,
         unlocks: 'tu carga según el esfuerzo (hoy solo cuenta la duración)',
-        why: 'Los modelos de carga (TRIMP de Banister, TSS de Coggan) multiplican la duración por la intensidad. Sin intensidad en casi todas las salidas, una hora suave y una hora dura cuentan igual.',
+        why: 'Los modelos de carga (TRIMP de Edwards, que usa el coach, o TSS de Coggan) multiplican la duración por la intensidad. Sin intensidad en casi todas las salidas, una hora suave y una hora dura cuentan igual.',
         action: m.hrMaxReliable
             ? 'Registra FC o potencia en todas las salidas.'
             : 'Primero completa tu FC máxima; después registra FC o potencia en todas las salidas.',

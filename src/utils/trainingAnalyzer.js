@@ -15,7 +15,7 @@ export const SECTIONS = [
     {
         // Not validated: besides the decision it prescribes today's session (new numbers are expected)
         key: 'recuperacion', label: 'Recuperación', diagnostic: false,
-        hint: 'explica la "Decisión de recuperación" ya tomada (no la cambies) y detalla la "Sesión de hoy" indicada, con la misma duración; si ya entrenó hoy, detalla la próxima sesión',
+        hint: 'explica la "Decisión de recuperación" ya tomada (no la cambies) y detalla la "Sesión de hoy" indicada, con la misma duración; si ya entrenó hoy, detalla la sesión de mañana',
     },
     {
         key: 'tendencia', label: 'Tendencia', diagnostic: true,
@@ -23,7 +23,7 @@ export const SECTIONS = [
     },
     {
         key: 'plan', label: 'Próximas 2 semanas', diagnostic: false,
-        hint: 'copia las líneas "Semana 1" y "Semana 2" de las PAUTAS DEL PLAN con las mismas sesiones y duraciones, agregando a cada sesión qué hacer (por ejemplo subidas o series), orientado al objetivo si existe',
+        hint: 'copia las líneas "Semana 1" y "Semana 2" de las PAUTAS DEL PLAN con las mismas sesiones y duraciones, con las mismas series entre paréntesis (no las cambies), y agrega a cada sesión dónde o cómo hacerla, orientado al objetivo si existe',
     },
     {
         key: 'enfoque', label: 'Enfoque', diagnostic: false,
@@ -116,9 +116,9 @@ export function buildFacts(m, { compact = false } = {}) {
     }
     add(ctx);
     add(`Días seguidos entrenando: ${m.streakDays}. Días con actividad en los últimos 14: ${m.activeDays14}.`);
-    add(`Decisión de recuperación: ${m.recovery.decision} (${m.recovery.detail}), porque ${m.recovery.reason}.`);
+    add(`Decisión de recuperación${m.today.done ? ' para el resto de hoy' : ''}: ${m.recovery.decision} (${m.recovery.detail}), porque ${m.recovery.reason}.`);
     add(m.today.done
-        ? `Sesión de hoy: ninguna, YA ENTRENÓ HOY (no digas que puede entrenar hoy). Próxima sesión (decidida, no la cambies): ${m.today.next}.`
+        ? `Sesión de hoy: ninguna, YA ENTRENÓ HOY (no digas que puede entrenar hoy). Sesión de mañana (decidida, no la cambies): ${m.today.next}.`
         : `Sesión de hoy (decidida, no la cambies): ${m.today.text}.`);
 
     add('\nCARGA:');
@@ -139,7 +139,7 @@ export function buildFacts(m, { compact = false } = {}) {
     if (m.efficiencyChangePct !== null) add(`Eficiencia (km/h por lpm, depende del terreno): ${signed(m.efficiencyChangePct)}% vs las 4 semanas anteriores.`);
     if (m.zones?.reliable) {
         const z = m.zones;
-        add(`Zonas de FC (28 días, ${z.coverage.withHr} de ${z.coverage.total} salidas con FC): Z1 ${z.pct[0]}%, Z2 ${z.pct[1]}%, Z3 ${z.pct[2]}%, Z4 ${z.pct[3]}%, Z5 ${z.pct[4]}% → suave ${z.low}%, media ${z.mid}%, alta ${z.high}%: ${z.reading}.`);
+        add(`Zonas de FC (28 días, ${z.coverage.withHr} de ${z.coverage.total} salidas con FC): Z1 ${z.pct[0]}%, Z2 ${z.pct[1]}%, Z3 ${z.pct[2]}%, Z4 ${z.pct[3]}%, Z5 ${z.pct[4]}% → bajo el primer umbral (Z1–Z3) ${z.low}%, umbral (Z4) ${z.mid}%, alta (Z5) ${z.high}%: ${z.reading}.`);
     }
     else if (m.zones) {
         add(`Zonas de FC: no concluyentes (${m.zones.unreliableReason}). No saques conclusiones sobre tu distribución de intensidad.`);
@@ -195,8 +195,10 @@ REGLAS:
 - La semana en curso está incompleta: no la uses para juzgar la carga ni el volumen.
 - Si hay un AVISO de historial corto, no hables de tendencias y dilo.
 - Si hay objetivo, orienta el plan hacia él y respeta la disponibilidad indicada. Si no hay disponibilidad, no supongas una.
+- Si el objetivo es "no definido", no menciones subidas, carreras ni eventos concretos: orienta los consejos a la forma general.
 - El plan debe ser coherente con el Enfoque y con la decisión de recuperación.
-- Zonas de FC (% de la FC máxima): Z1 <60%, Z2 60–70%, Z3 70–80%, Z4 80–90%, Z5 >90%.
+- Zonas de FC (% de la FC máxima): Z1 <60%, Z2 60–70%, Z3 70–80%, Z4 80–90%, Z5 >90%. Para la distribución de intensidad (modelo de 3 zonas de Seiler), Z1–Z3 están bajo el primer umbral y cuentan como suaves; Z4 es la zona de umbral y Z5 la alta.
+- La carga se mide en TRIMP: minutos multiplicados por el peso de la zona de FC (1 en Z1 a 5 en Z5).
 - Si un dato dice "no concluyente" o falta, no lo menciones como hallazgo ni lo uses en el Enfoque. No recomiendes mejorar algo que no se pudo medir.
 - Si hay DATOS PENDIENTES, en Tendencia di en una frase qué no se puede concluir todavía. Si lo más importante que falta saber depende de un dato pendiente, el Enfoque es conseguir ese dato (usa su "Cómo obtenerlo").
 - Si recibes un EJEMPLO, es de otro deportista y solo muestra el formato: no copies su objetivo, sus números ni sus sesiones.
@@ -214,33 +216,33 @@ Objetivo: Subir el Alto de Las Palmas sin parar (en 31 días, 4 semanas)
 FC máxima: 186 lpm (perfil)
 
 ÚLTIMA SESIÓN:
-mié 5 mar (hace 1 d), cycling, 42 km, 95 min, 610 m desnivel, 26.5 km/h, FC media 141 lpm (76% máx), carga 52
+mié 5 mar (hace 1 d), cycling, 42 km, 95 min, 610 m desnivel, 26.5 km/h, FC media 141 lpm (76% máx), carga 285
 Terminó hace 20 h. Duró 1.1× tu duración habitual (86 min). Exigente: no. Larga: no.
 Días seguidos entrenando: 1. Días con actividad en los últimos 14: 5.
 Decisión de recuperación: entrenar (puedes subir volumen o intensidad), porque carga reciente por debajo de tu base.
-Sesión de hoy (decidida, no la cambies): sesión de 1 h con intensidad en Z4–Z5.
+Sesión de hoy (decidida, no la cambies): sesión de 1 h con intensidad en Z4–Z5 (4 × 4 min).
 
 CARGA:
-Carga 7 días: 96 vs base semanal (promedio 4 semanas): 141. Ratio 0.7 → baja: estás entrenando menos que tu base habitual.
+Carga 7 días: 520 vs base semanal (promedio 4 semanas): 760. Ratio 0.7 → baja: estás entrenando menos que tu base habitual.
 
 TENDENCIAS:
 Volumen: 3.9 h/semana (últimas 4 semanas) vs 5.2 h/semana (4 anteriores), -25%, bajando.
-Zonas de FC (28 días): Z1 8%, Z2 21%, Z3 46%, Z4 20%, Z5 5% → suave 29%, media 46%, alta 25%: mucho tiempo en zona media (Z3).
+Zonas de FC (28 días): Z1 8%, Z2 21%, Z3 30%, Z4 36%, Z5 5% → bajo el primer umbral (Z1–Z3) 59%, umbral (Z4) 36%, alta (Z5) 5%: mucho tiempo en zona de umbral (Z4, 80–90 % de la FC máx): entrenas a menudo a ritmo "duro" sin llegar a ser intervalos.
 Deriva cardíaca media en salidas suaves y constantes de 1–4 h (28 días): 7.8% en 3 salidas → base aeróbica mejorable.
 
 PAUTAS DEL PLAN (calculadas, respétalas):
 Volumen: semana 1 = 4.5 h, semana 2 = 5 h (subir de forma gradual (máximo ~15–20% por semana) hacia tu base).
-Sesiones intensas (Z4–Z5) por semana: máximo 1. Salida más larga: hasta 2 h. Intensidad: cambia el tiempo de Z3 por Z2: las salidas suaves deben ser realmente suaves.
+Sesiones intensas (Z4–Z5) por semana: máximo 1. Salida más larga: hasta 2 h. Intensidad: cambia el tiempo en zona de umbral (Z4) por Z2 en las salidas suaves, y deja la intensidad para las sesiones intensas.
 Plan (ya suma el total; copia estas dos líneas y agrega a cada sesión qué hacer):
-Semana 1 (4.5 h): salida larga de 2 h en Z2, sesión de 1 h con intensidad en Z4–Z5, sesión de 1.5 h suave en Z1–Z2.
-Semana 2 (5 h): salida larga de 2 h en Z2, sesión de 1.5 h con intensidad en Z4–Z5, sesión de 1.5 h suave en Z1–Z2.`;
+Semana 1 (4.5 h): salida larga de 2 h en Z2, sesión de 1 h con intensidad en Z4–Z5 (4 × 4 min), sesión de 1.5 h suave en Z1–Z2.
+Semana 2 (5 h): salida larga de 2 h en Z2, sesión de 1.5 h con intensidad en Z4–Z5 (5 × 6 min), sesión de 1.5 h suave en Z1–Z2.`;
 
 const EXAMPLE_ANSWER = {
-    carga: 'Tu carga de 7 días (96) está por debajo de tu base de 141, ratio 0.7: estás entrenando menos de lo habitual.',
-    recuperacion: 'Puedes entrenar hoy: la última salida fue moderada (76% de tu FC máxima) y han pasado 20 h. Hoy toca la sesión de 1 h con intensidad: calienta 20 min en Z2, haz 3 subidas de 5 min en Z4 con 5 min suaves entre ellas y termina suave.',
-    tendencia: 'El volumen bajó un 25% (de 5.2 a 3.9 h/semana) y el 46% de tu tiempo está en Z3; la deriva de 7.8% indica que la base aeróbica aún es débil.',
-    plan: 'Semana 1 (4.5 h): salida larga de 2 h en Z2 en terreno similar al de la subida, sesión de 1 h con intensidad en Z4–Z5 (3 subidas de 5 min) y sesión de 1.5 h suave en Z1–Z2. Semana 2 (5 h): salida larga de 2 h en Z2, sesión de 1.5 h con intensidad en Z4–Z5 (4 subidas de 6 min) y sesión de 1.5 h suave en Z1–Z2.',
-    enfoque: 'Saca tiempo de Z3: haz las salidas largas realmente suaves (Z2) para bajar la deriva por debajo de 5% antes de la subida.',
+    carga: 'Tu carga de 7 días (520) está por debajo de tu base de 760, ratio 0.7: estás entrenando menos de lo habitual.',
+    recuperacion: 'Puedes entrenar hoy: la última salida fue moderada (76% de tu FC máxima) y han pasado 20 h. Hoy toca la sesión de 1 h con intensidad: calienta 15 min en Z1–Z2, haz 4 series de 4 min en Z4–Z5 con 4 min suaves entre ellas y termina suave.',
+    tendencia: 'El volumen bajó un 25% (de 5.2 a 3.9 h/semana) y el 36% de tu tiempo está en zona de umbral (Z4); la deriva de 7.8% indica que la base aeróbica aún es débil.',
+    plan: 'Semana 1 (4.5 h): salida larga de 2 h en Z2 en terreno similar al de la subida, sesión de 1 h con intensidad en Z4–Z5 (4 × 4 min) y sesión de 1.5 h suave en Z1–Z2. Semana 2 (5 h): salida larga de 2 h en Z2, sesión de 1.5 h con intensidad en Z4–Z5 (5 × 6 min) y sesión de 1.5 h suave en Z1–Z2.',
+    enfoque: 'Saca tiempo de la zona de umbral: haz las salidas largas realmente suaves (Z2) para bajar la deriva por debajo de 5% antes de la subida.',
 };
 
 /**
@@ -291,11 +293,36 @@ export function parseSections(text) {
 
 // Distinctive bits of the worked example; seeing them in an answer means the model copied it.
 const EXAMPLE_MARKERS = ['Las Palmas', '7.8%', '5.2 a 3.9'];
+// A specific event or goal, which an athlete without a goal can't have: usually the
+// example's goal ("antes de la subida") carried over. "en las subidas" (terrain) is fine.
+const GOAL_PHRASES_RE = /\b(?:la subida|el puerto|la carrera|tu carrera|el evento|tu evento|la competencia|tu competencia|el gran fondo|tu objetivo)\b/gi;
+const NO_GOAL = 'Objetivo: no definido';
 
-/** Example phrases that leaked into the answer (and aren't in the real facts). */
+/**
+ * Example phrases that leaked into the answer and aren't in the real facts, and
+ * mentions of a goal when the athlete has none. Returns the phrases as written.
+ */
 export function findExampleLeaks(sections, facts) {
-    const text = Object.values(sections).join(' ');
-    return EXAMPLE_MARKERS.filter(m => text.includes(m) && !facts.includes(m));
+    const text = Object.values(sections).filter(v => typeof v === 'string').join(' ');
+    const out = EXAMPLE_MARKERS.filter(m => text.includes(m) && !facts.includes(m));
+    if (facts.includes(NO_GOAL)) {
+        for (const m of text.matchAll(GOAL_PHRASES_RE)) if (!out.includes(m[0])) out.push(m[0]);
+    }
+    return out;
+}
+
+/** Ask the model to rewrite the sections that copied the example or invented a goal. */
+function leakCorrectionMessage(leaks, facts) {
+    const why = facts.includes(NO_GOAL)
+        ? 'Este deportista no tiene objetivo definido: no menciones subidas, carreras ni eventos concretos, y orienta los consejos a la forma general.'
+        : 'Eso viene del EJEMPLO de otro deportista, no de estos datos.';
+    return `Tu respuesta menciona ${leaks.map(l => `"${l}"`).join(', ')}. ${why} Responde de nuevo el mismo JSON, igual que antes pero sin eso.`;
+}
+
+/** Drop the sentences of a text that contain any of the phrases; null if nothing would be left. */
+function dropSentences(text, phrases) {
+    const kept = text.split(/(?<=[.!?])\s+/).filter(sentence => !phrases.some(p => sentence.toLowerCase().includes(p.toLowerCase())));
+    return kept.length ? kept.join(' ') : null;
 }
 
 const NUM_RE = /(?<![A-Za-z\d])-?\d+(?:[.,]\d+)?/g;
@@ -394,7 +421,7 @@ export function rulePlanText(plan) {
  * chat(messages) → raw text (JSON, as requested with RESPONSE_SCHEMA).
  * @returns {{ sections, raw, planIssues, planRetried, planFallback }}
  */
-export async function analyzeWithPlanCheck(request, chat, { onRetry } = {}) {
+export async function analyzeWithPlanCheck(request, chat, { onRetry, onLeakRetry } = {}) {
     const parse = (raw) => { try { return JSON.parse(raw); } catch { return {}; } };
     const plan = request.metrics.plan;
     let raw = await chat(request.messages);
@@ -425,7 +452,33 @@ export async function analyzeWithPlanCheck(request, chat, { onRetry } = {}) {
         raw = JSON.stringify(sections);
         issues = [];
     }
-    return { sections, raw, planIssues: issues, planRetried, planFallback };
+
+    // Copied from the example or an invented goal: ask once more, then drop what still carries it
+    const leaks = findExampleLeaks(sections, request.facts);
+    const leakRetried = leaks.length > 0;
+    if (leakRetried) {
+        onLeakRetry?.(leaks);
+        const has = (key, found) => found.some(l => sections[key]?.toLowerCase().includes(l.toLowerCase()));
+        const keys = SECTIONS.map(s => s.key).filter(k => has(k, leaks));
+        const fixed = parse(await chat([
+            ...request.messages,
+            { role: 'assistant', content: JSON.stringify(sections) },
+            { role: 'user', content: leakCorrectionMessage(leaks, request.facts) },
+        ]));
+        sections = { ...sections };
+        for (const k of keys) {
+            const text = fixed[k];
+            const ok = typeof text === 'string' && text.trim() && !findExampleLeaks({ [k]: text }, request.facts).length &&
+                (k !== 'plan' || !checkPlan(text, plan).issues.length);
+            if (ok) sections[k] = text;
+            else {
+                const left = findExampleLeaks({ [k]: sections[k] }, request.facts);
+                sections[k] = k === 'plan' ? rulePlanText(plan) : dropSentences(sections[k], left) ?? sections[k];
+            }
+        }
+        raw = JSON.stringify(sections);
+    }
+    return { sections, raw, planIssues: issues, planRetried, planFallback, leaks, leakRetried };
 }
 
 // ---------------------------------------------------------------------------
@@ -449,13 +502,18 @@ const CHAT_HISTORY_TURNS = 12;
  * Messages for a chat turn: the athlete's facts and the analysis already given,
  * then the conversation so far (history: [{ role: 'user' | 'assistant', content }]).
  */
-export function buildChatMessages({ facts, sections, rawText = '', notes = [] }, history) {
+export function buildChatMessages({ facts, sections, rawText = '', notes = [], planner = null }, history) {
     const analysis = Object.keys(sections || {}).length ? sectionsToMarkdown(sections) : rawText;
     // Warnings the app showed under the analysis, so the coach can clarify them if asked
     const warnings = notes.length ? `\n\nAVISOS QUE LA APP MOSTRÓ BAJO EL ANÁLISIS:\n${notes.map(n => `- ${n}`).join('\n')}` : '';
+    // The day-by-day week the app's planner shows (possibly moved by the athlete)
+    const week = planner
+        ? `\n\nPLANIFICADOR DE LOS PRÓXIMOS 7 DÍAS, DEL ${planner.label.toUpperCase()} (lo que el deportista ve en la pestaña "Próximos 7 días"; ` +
+          `si pregunta qué hacer un día de esa semana, responde con esto y no lo cambies sin que lo pida):\n${planner.text}`
+        : '';
     return [
         { role: 'system', content: CHAT_SYSTEM },
-        { role: 'user', content: `DATOS DEL DEPORTISTA\n${facts}` },
+        { role: 'user', content: `DATOS DEL DEPORTISTA\n${facts}${week}` },
         { role: 'assistant', content: `ANÁLISIS QUE YA TE DI\n${analysis || '(sin análisis)'}${warnings}` },
         ...history.slice(-CHAT_HISTORY_TURNS * 2),
     ];

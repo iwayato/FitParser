@@ -15,15 +15,23 @@ const HR_MAX = 185;
  * @param {Object} o - {
  *   drift: HR rise over the ride as fraction (0.06 = +6%), speed, te,
  *   climb: meters climbed in the second half, which also slows it down (hilly ride),
- *   noSensors: like a bike computer without HR or altimetry (no HR, constant altitude, ascent 0)
+ *   noSensors: like a bike computer without HR or altimetry (no HR, constant altitude, ascent 0),
+ *   intervals: { reps, minutes, hrPct } work reps after a 15-min warm-up, with equal easy recoveries at `hrPct`
  * }
  */
 export function ride(daysAgo, minutes, hrPct, o = {}) {
-    const { drift = 0.02, speed = 26, te, climb = 0, noSensors = false } = o;
+    const { drift = 0.02, speed = 26, te, climb = 0, noSensors = false, intervals } = o;
     const start = new Date(NOW.getTime() - daysAgo * DAY);
     const step = 15; // seconds between points
     const n = Math.floor((minutes * 60) / step);
     const avgHr = hrPct * HR_MAX;
+    // HR target of the point at `sec`: the work reps' HR during intervals, else the ride's
+    const repHr = (sec) => {
+        if (!intervals) return null;
+        const t = sec - 15 * 60;
+        const cycle = intervals.minutes * 120;
+        return t >= 0 && t < intervals.reps * cycle && t % cycle < intervals.minutes * 60 ? intervals.hrPct * HR_MAX : null;
+    };
     const points = [];
     let distance = 0;
     for (let i = 0; i < n; i++) {
@@ -42,7 +50,7 @@ export function ride(daysAgo, minutes, hrPct, o = {}) {
             altitude: noSensors ? 0.05 : 600 + Math.sin(i / 50) * 2 + (secondHalf ? climb * (f - 0.5) * 2 : 0),
         };
         // HR centred on avgHr, rising linearly by `drift` across the ride
-        if (!noSensors) point.heartRate = Math.round(avgHr * (1 - drift / 2 + drift * f) + Math.sin(i / 7) * 3);
+        if (!noSensors) point.heartRate = Math.round((repHr(i * step) ?? avgHr * (1 - drift / 2 + drift * f)) + Math.sin(i / 7) * 3);
         points.push(point);
     }
     const km = Math.round(distance * 10) / 10;
@@ -56,8 +64,8 @@ export function ride(daysAgo, minutes, hrPct, o = {}) {
             avgSpeed: Math.round((km / minutes) * 60 * 10) / 10,
             totalAscent: noSensors ? 0 : Math.round(km * 2 + climb),
             ...(!noSensors && {
-                avgHeartRate: Math.round(avgHr),
-                maxHeartRate: Math.round(Math.min(HR_MAX, avgHr * 1.15)),
+                avgHeartRate: Math.round(points.reduce((sum, p) => sum + p.heartRate, 0) / points.length),
+                maxHeartRate: Math.round(Math.min(HR_MAX, Math.max(...points.map(p => p.heartRate)))),
             }),
             ...(te && { aerobicTrainingEffect: te }),
         },
@@ -110,11 +118,14 @@ export const SCENARIOS = [
     },
     {
         id: 'normal-z3',
-        description: 'Semana normal y constante, pero casi todo en Z3 y con deriva alta',
+        description: 'Semana normal y constante, casi todo en Z3 (70–80 %, bajo el primer umbral) y con deriva alta: no es "zona media"',
         routes: [
             ...regular(56, 1.5, 3, 110, 0.76, { drift: 0.14 }),
         ],
-        expect: { loadStatus: 'óptima', recovery: 'entrenar', zonesMidAtLeast: 40, decouplingAbove: 5, notPending: ['fcMax', 'fcCobertura', 'cargaIntensidad', 'historial', 'deriva'] },
+        expect: {
+            loadStatus: 'óptima', recovery: 'entrenar', zonesMidAtMost: 24, decouplingAbove: 5, notPending: ['fcMax', 'fcCobertura', 'cargaIntensidad', 'historial', 'deriva'],
+            factsExclude: ['zona de umbral (Z4, 80–90 %'],
+        },
         profile: { goal: 'Gran fondo de 160 km', goalDate: '2026-05-10', weeklyHours: 7, trainingDays: 'mar, jue, sáb, dom', maxHeartRate: HR_MAX },
     },
     {
@@ -167,11 +178,37 @@ export const SCENARIOS = [
         profile: {},
     },
     {
+        id: 'umbral',
+        description: 'Semana normal, pero casi todo al 84 % de la FC máx (entre umbrales): sí es "zona de umbral"',
+        routes: [
+            ...regular(56, 1.5, 3, 90, 0.84, { drift: 0.03 }),
+        ],
+        expect: { zonesMidAtLeast: 25, intensityNoteIncludes: 'umbral' },
+    },
+    {
+        id: 'intervalos',
+        description: 'Base suave regular y, hace 12 h, 1 h de intervalos (4 × 4 min al 92 %) con FC media baja (~74 %) y sin Training Effect',
+        routes: [
+            ...regular(56, 1, 3, 60, 0.66),
+            ride(0.5, 60, 0.66, { intervals: { reps: 4, minutes: 4, hrPct: 0.92 } }),
+        ],
+        expect: { lastHard: true, recovery: 'descanso', lastLoadVsEasyAtLeast: 1.25, todayKind: 'suave', todayExcludes: 'mañana descansa' },
+    },
+    {
+        id: 'dias-rango',
+        description: 'Perfil con días de entrenamiento escritos como rango ("lun a vie"): el plan usa 5 sesiones',
+        routes: [
+            ...regular(56, 1, 5, 75, 0.68),
+        ],
+        expect: { sessions: 5 },
+        profile: { maxHeartRate: HR_MAX, trainingDays: 'lun a vie' },
+    },
+    {
         id: 'carga-elevada',
-        description: 'Base de ~5 h/semana, última semana ~40% más y una salida exigente (no larga) hace ~2.5 días',
+        description: 'Base de 5 h/semana, última semana ~45% más (7.25 h) y una salida exigente (no larga) hace ~2.5 días',
         routes: [
             ...regular(56, 8, 3, 100, 0.72),
-            ride(6, 130, 0.76), ride(4.2, 110, 0.75), ride(2.6, 160, 0.82, { te: 4.2 }),
+            ride(6, 150, 0.76), ride(4.2, 120, 0.75), ride(2.6, 165, 0.82, { te: 4.2 }),
         ],
         expect: { loadStatus: 'elevada', recovery: 'suave', maxHardSessions: 1, noVolumeIncrease: true },
     },
@@ -187,6 +224,19 @@ export function checkMetrics(m, expect, facts = '', requirements = []) {
     if (expect.recovery && m.recovery.decision !== expect.recovery) fails.push(`recuperación: esperaba "${expect.recovery}", obtuvo "${m.recovery.decision}"`);
     if (expect.shortHistory !== undefined && m.shortHistory !== expect.shortHistory) fails.push(`historial corto: esperaba ${expect.shortHistory}`);
     if (expect.zonesMidAtLeast && !(m.zones?.mid >= expect.zonesMidAtLeast)) fails.push(`zona media: esperaba ≥${expect.zonesMidAtLeast}%, obtuvo ${m.zones?.mid}`);
+    if (expect.zonesMidAtMost !== undefined && !(m.zones?.mid <= expect.zonesMidAtMost)) fails.push(`zona de umbral: esperaba ≤${expect.zonesMidAtMost}%, obtuvo ${m.zones?.mid}`);
+    if (expect.intensityNoteIncludes && !m.plan.intensityNote.includes(expect.intensityNoteIncludes)) fails.push(`nota de intensidad: esperaba "${expect.intensityNoteIncludes}", obtuvo "${m.plan.intensityNote}"`);
+    if (expect.lastHard !== undefined && m.last.hard !== expect.lastHard) fails.push(`última sesión exigente: esperaba ${expect.lastHard}, obtuvo ${m.last.hard}`);
+    if (expect.sessions && m.plan.week1Split.length !== expect.sessions) fails.push(`sesiones por semana: esperaba ${expect.sessions}, obtuvo ${m.plan.week1Split.length}`);
+    if (expect.lastLoadVsEasyAtLeast) {
+        // Load per minute of the last session vs an easy week (week 2 back: only easy rides)
+        const perMin = m.last.load / (m.last.route.summary.totalMovingTime / 60);
+        const easy = m.weeks[1].load / (m.weeks[1].hours * 60);
+        const ratio = Math.round((perMin / easy) * 100) / 100;
+        if (!(ratio >= expect.lastLoadVsEasyAtLeast)) fails.push(`carga por minuto de la sesión intensa: esperaba ≥${expect.lastLoadVsEasyAtLeast}× la de una semana suave, obtuvo ${ratio}×`);
+    }
+    if (expect.todayKind && m.today.kind !== expect.todayKind) fails.push(`sesión de hoy/mañana: esperaba "${expect.todayKind}", obtuvo "${m.today.kind}" (${m.today.text})`);
+    if (expect.todayExcludes && m.today.text.includes(expect.todayExcludes)) fails.push(`sesión de hoy/mañana: no debería decir "${expect.todayExcludes}" (${m.today.text})`);
     if (expect.decouplingAbove && !(m.decouplingStats.steadyAvg > expect.decouplingAbove)) fails.push(`deriva: esperaba >${expect.decouplingAbove}%, obtuvo ${m.decouplingStats.steadyAvg}`);
     const reqs = Object.fromEntries(requirements.map(r => [r.key, r.status]));
     for (const key of expect.pending || []) {

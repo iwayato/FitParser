@@ -1,5 +1,6 @@
 import { subWeeks, startOfWeek, addDays, format, differenceInCalendarDays } from 'date-fns';
 import { estimatePower, canEstimatePower, DEFAULT_BIKE_WEIGHT_KG, DEFAULT_RIDER_WEIGHT_KG } from './powerEstimator';
+import { sessionsFromTrainingDays } from './trainingDays';
 
 // Pure training metrics. Everything the AI coach is told is computed here,
 // including rule-based decisions (load status, recovery), so the model only
@@ -22,18 +23,19 @@ export const median = (arr) => {
 // Intensity and load
 // ---------------------------------------------------------------------------
 
-export const DEFAULT_INTENSITY = 0.75;
-
 /**
- * Intensity factor of a session (0–1+). Uses power vs FTP when both exist,
- * otherwise avg HR vs max HR, otherwise assumes a moderate 0.75.
+ * Weight of each HR zone in Edwards' TRIMP (minutes × 1…5 for 50–60 % … 90–100 %
+ * of max HR; below 50 % counts 0). Unlike minutes × intensity², it weighs hard
+ * minutes as much more costly than easy ones, as HR-based load models do.
  */
-export function intensityOf(route, { hrMax, ftp }) {
-    const s = route.summary;
-    if (ftp && s.avgPower) return s.avgPower / ftp;
-    if (hrMax && s.avgHeartRate) return s.avgHeartRate / hrMax;
-    return DEFAULT_INTENSITY;
-}
+const EDWARDS_WEIGHTS = [1, 2, 3, 4, 5];
+const EDWARDS_FLOOR = 0.5;
+/** Weight for a whole session from its average: same scale, for rides without HR points. */
+const zoneWeight = (frac) => (frac < EDWARDS_FLOOR ? 0 : Math.min(5, Math.floor((frac - 0.4) * 10)));
+// Power zones (Coggan, % of FTP) mapped to the same 1–5 scale: <55, 55–75, 75–90, 90–105, >105
+const powerWeight = (iF) => (iF < 0.55 ? 1 : iF < 0.75 ? 2 : iF < 0.9 ? 3 : iF < 1.05 ? 4 : 5);
+/** Weight for sessions without any intensity: an easy Z2 ride. */
+export const DEFAULT_ZONE_WEIGHT = 2;
 
 /** Whether a session has a measured intensity (power with FTP, or HR with a trusted max HR). */
 export function hasMeasuredIntensity(route, { hrMax, hrMaxReliable, ftp }) {
@@ -42,13 +44,26 @@ export function hasMeasuredIntensity(route, { hrMax, hrMaxReliable, ftp }) {
 }
 
 /**
- * Session load: moving minutes × intensity², a simplified TRIMP/TSS.
- * With opts.durationOnly every session gets the same intensity, so loads stay
+ * Session load in TRIMP units (Edwards): from the time in each HR zone when the
+ * ride has HR points, else from the average HR or power, else as an easy ride.
+ * With opts.durationOnly every session is scored as easy, so loads stay
  * comparable when only some sessions were recorded with HR or power.
  */
 export function sessionLoad(route, opts) {
-    const i = opts.durationOnly ? DEFAULT_INTENSITY : intensityOf(route, opts);
-    return minutesOf(route) * i * i;
+    const minutes = minutesOf(route);
+    if (opts.durationOnly) return minutes * DEFAULT_ZONE_WEIGHT;
+    const s = route.summary;
+    if (opts.hrMax) {
+        const z = hrZones(route.points, opts.hrMax);
+        // Points cover most of the ride: weigh each zone, scaled to the moving time
+        if (z.hrSeconds >= minutes * 60 * 0.5) {
+            const trimp = z.seconds.reduce((sum, sec, i) => sum + (sec / 60) * EDWARDS_WEIGHTS[i], 0) - z.belowFloor / 60;
+            return trimp * (minutes * 60) / z.hrSeconds;
+        }
+        if (s.avgHeartRate) return minutes * zoneWeight(s.avgHeartRate / opts.hrMax);
+    }
+    if (opts.ftp && s.avgPower) return minutes * powerWeight(s.avgPower / opts.ftp);
+    return minutes * DEFAULT_ZONE_WEIGHT;
 }
 
 export function intensityLabel(pct) {
@@ -59,10 +74,21 @@ export function intensityLabel(pct) {
 }
 
 /** Whether a session was hard enough to need recovery. */
+// A session is hard when it has this much time near or above the second threshold,
+// even if the average is low: intervals with warm-up and recoveries average ~70–75 %.
+// 85 % (not 80 %) so the cardiac drift of a steady ride isn't taken for intervals.
+const HARD_HR_FRAC = 0.85;
+export const HARD_MIN_ABOVE85_S = 8 * 60;
+export const HARD_MIN_Z5_S = 4 * 60;
+
 export function isHardSession(route, opts) {
     const s = route.summary;
     if (s.aerobicTrainingEffect >= 4 || s.anaerobicTrainingEffect >= 3) return true;
-    if (opts.hrMax && opts.hrMaxReliable && s.avgHeartRate && s.avgHeartRate / opts.hrMax >= 0.8) return true;
+    if (opts.hrMax && opts.hrMaxReliable) {
+        if (s.avgHeartRate && s.avgHeartRate / opts.hrMax >= 0.8) return true;
+        const { seconds, above85 } = hrZones(route.points, opts.hrMax);
+        if (above85 >= HARD_MIN_ABOVE85_S || seconds[4] >= HARD_MIN_Z5_S) return true;
+    }
     if (opts.ftp && s.avgPower && s.avgPower / opts.ftp >= 0.85) return true;
     return false;
 }
@@ -155,19 +181,36 @@ function evenTerrain(points) {
 
 /** Seconds spent in each HR zone [Z1..Z5] for one route. */
 export function zoneSeconds(points, hrMax) {
-    const zones = [0, 0, 0, 0, 0];
-    if (!hrMax || !points?.length) return zones;
+    return hrZones(points, hrMax).seconds;
+}
+
+// The same ride is scored several times (load, hard or not, zones): cached per max HR
+const zoneCache = new WeakMap();
+
+/** Time in zones for one route: seconds in Z1..Z5, the total seconds with HR and the Z1 seconds under 50 % (no load) and the seconds at 85 %+. */
+function hrZones(points, hrMax) {
+    if (!hrMax || !points?.length) return { seconds: [0, 0, 0, 0, 0], hrSeconds: 0 };
+    let byMax = zoneCache.get(points);
+    if (!byMax) zoneCache.set(points, (byMax = new Map()));
+    if (byMax.has(hrMax)) return byMax.get(hrMax);
+    const seconds = [0, 0, 0, 0, 0];
+    let hrSeconds = 0, belowFloor = 0, above85 = 0;
     for (let i = 1; i < points.length; i++) {
         const p = points[i];
         if (!p.heartRate) continue;
         const dt = tsOf(p) - tsOf(points[i - 1]);
         if (!(dt > 0) || dt > MAX_GAP_S) continue;
+        hrSeconds += dt;
         const frac = p.heartRate / hrMax;
+        if (frac < EDWARDS_FLOOR) belowFloor += dt;
+        if (frac >= HARD_HR_FRAC) above85 += dt;
         let z = ZONE_BOUNDS.findIndex(b => frac < b);
         if (z === -1) z = 4;
-        zones[z] += dt;
+        seconds[z] += dt;
     }
-    return zones;
+    const out = { seconds, hrSeconds, belowFloor, above85 };
+    byMax.set(hrMax, out);
+    return out;
 }
 
 const MIN_DECOUPLING_S = 3600;
@@ -297,8 +340,16 @@ export function decideRecovery({ hoursSince, lastHard, lastLong, loadRatio, load
     return { decision: 'entrenar', detail: 'sesión normal según tu plan', reason: 'recuperación suficiente' };
 }
 
+/**
+ * Intensity distribution in Seiler's 3-zone model: below the first threshold
+ * (VT1, ~80 % of max HR: Z1–Z3), between thresholds (Z4) and above (Z5).
+ * Endurance athletes spend ~75–80 % below VT1; a lot of time between the
+ * thresholds is the "threshold trap".
+ */
+export const THRESHOLD_HEAVY_PCT = 25;
+
 export function classifyIntensityDistribution(pctLow, pctMid, pctHigh) {
-    if (pctMid >= 40) return 'mucho tiempo en zona media (Z3): entrenas casi siempre a ritmo "cómodo-duro"';
+    if (pctMid >= THRESHOLD_HEAVY_PCT) return 'mucho tiempo en zona de umbral (Z4, 80–90 % de la FC máx): entrenas a menudo a ritmo "duro" sin llegar a ser intervalos';
     if (pctLow >= 75 && pctHigh >= 5) return 'distribución polarizada: mayoría suave con algo de intensidad alta';
     if (pctLow >= 80) return 'casi todo suave: poca intensidad alta';
     if (pctHigh >= 25) return 'mucha intensidad alta: revisa la recuperación';
@@ -336,11 +387,26 @@ export function splitWeek(hours, { longest, hard, sessions }) {
     return out;
 }
 
-/** "salida larga de 3 h en Z2, sesión de 1.5 h con intensidad en Z4–Z5, sesión de 1 h suave en Z1–Z2" */
+/**
+ * Intervals for a hard session: 4-min reps (6 min from 1.5 h) with equal easy
+ * recovery, after a 15-min warm-up and before a 10-min cool-down; 2 to 6 reps.
+ * Shared by the analysis and the week planner so both prescribe the same.
+ */
+export function intervalsFor(hours) {
+    const min = Math.round(hours * 60);
+    const minutes = min >= 90 ? 6 : 4;
+    const reps = Math.max(2, Math.min(6, Math.floor((min - 25) / (minutes * 2))));
+    return { reps, minutes };
+}
+
+/** "salida larga de 3 h en Z2, sesión de 1.5 h con intensidad en Z4–Z5 (5 × 6 min), sesión de 1 h suave en Z1–Z2" */
 export function describeSplit(split) {
     const label = {
         larga: (h) => `salida larga de ${h} h en Z2`,
-        intensa: (h) => `sesión de ${h} h con intensidad en Z4–Z5`,
+        intensa: (h) => {
+            const { reps, minutes } = intervalsFor(h);
+            return `sesión de ${h} h con intensidad en Z4–Z5 (${reps} × ${minutes} min)`;
+        },
         suave: (h) => `sesión de ${h} h suave en Z1–Z2`,
     };
     return split.map(x => label[x.kind](x.hours)).join(', ');
@@ -349,23 +415,26 @@ export function describeSplit(split) {
 /**
  * Today's session, decided by rules from the recovery decision and the week-1
  * split, so the analysis and the chat always prescribe the same thing.
- * Hard and long sessions already done this week aren't repeated, and a hard or
- * long ride isn't followed by another one. When you already rode today, the
- * session is for your next ride (`done`).
+ * Hard and long sessions already done this week aren't repeated, and the day
+ * after a hard or long ride is easy. When you already rode today, the session
+ * is tomorrow's (`done`), decided with tomorrow's recovery (`nextRecovery`):
+ * today's would apply the 24-h rest after a hard ride to a day that is past it.
  * @returns {{ kind: 'descanso' | 'larga' | 'intensa' | 'suave', hours: number | null, text: string, done: boolean }}
  */
-export function todaySession({ trainedToday = false, ...opts }) {
-    const s = pickSession(opts);
-    if (!trainedToday) return { ...s, done: false };
-    const next = s.kind === 'descanso' ? 'mañana descansa, sin entrenamiento' : `próxima sesión: ${s.text}`;
+export function todaySession({ trainedToday = false, nextRecovery, ...opts }) {
+    if (!trainedToday) return { ...pickSession(opts), done: false };
+    // Tomorrow comes right after today's ride
+    const s = pickSession({ ...opts, recovery: nextRecovery ?? opts.recovery, dayAfterLast: true });
+    const next = s.kind === 'descanso' ? 'mañana descansa, sin entrenamiento' : `mañana: ${s.text}`;
     return { ...s, done: true, next: s.text, text: `ya entrenaste hoy; descansa el resto del día y ${next}` };
 }
 
-function pickSession({ recovery, split, lastHard, lastLong, hardDoneThisWeek, longDoneThisWeek, hardPerWeek }) {
+function pickSession({ recovery, split, lastHard, lastLong, hardDoneThisWeek, longDoneThisWeek, hardPerWeek, dayAfterLast = false }) {
     if (recovery.decision === 'descanso') return { kind: 'descanso', hours: null, text: 'descanso, sin entrenamiento' };
     if (recovery.decision === 'descanso o muy suave') return { kind: 'suave', hours: 0.75, text: 'descanso o como máximo 45 min muy suave en Z1' };
     const easy = split.find(x => x.kind === 'suave');
-    if (recovery.decision === 'suave') {
+    // The day after a hard or long ride is easy, as the week planner lays it out
+    if (recovery.decision === 'suave' || (dayAfterLast && (lastHard || lastLong))) {
         const hours = Math.min(1, easy?.hours ?? 1);
         return { kind: 'suave', hours, text: describeSplit([{ kind: 'suave', hours }]) };
     }
@@ -413,8 +482,8 @@ export function planTargets({ loadStatus, lastWeekHours, baseHours, longestRecen
         hard = 2; rationale = 'progresión suave sobre tu base';
     }
     const longest = r1(Math.max(1.5, Math.min(longestRecentH * 1.1, w2 * 0.45)) || 1.5);
-    const intensityNote = zonesMid != null && zonesMid >= 40
-        ? 'cambia el tiempo de Z3 por Z2: las salidas suaves deben ser realmente suaves'
+    const intensityNote = zonesMid != null && zonesMid >= THRESHOLD_HEAVY_PCT
+        ? 'cambia el tiempo en zona de umbral (Z4) por Z2 en las salidas suaves, y deja la intensidad para las sesiones intensas'
         : 'mantén el resto del tiempo en Z1–Z2';
     const splitOpts = { longest, hard, sessions: sessionsPerWeek };
     return {
@@ -543,7 +612,8 @@ export function computeTrainingMetrics(routes, profile = {}, now = new Date()) {
     let zones = null;
     if (zoneTime > 1800) {
         const pct = zoneTotals.map(s => Math.round((s / zoneTime) * 100));
-        const low = pct[0] + pct[1], mid = pct[2], high = pct[3] + pct[4];
+        // Seiler's 3 zones: below VT1 (Z1–Z3), between thresholds (Z4), above (Z5)
+        const low = pct[0] + pct[1] + pct[2], mid = pct[3], high = pct[4];
         const coverage = { withHr: hrSessions, total: last28.length };
         const partial = hrSessions / last28.length < MIN_HR_COVERAGE;
         let unreliableReason = null;
@@ -590,6 +660,8 @@ export function computeTrainingMetrics(routes, profile = {}, now = new Date()) {
     if (differenceInCalendarDays(now, startOf(last)) > 1) streakDays = 0; // streak already broken by rest
 
     const recovery = decideRecovery({ hoursSince, lastHard, lastLong, loadRatio, loadStatus: load.status, spike, streakDays });
+    // Tomorrow's, for when you already rode today: the same rules a day later
+    const nextRecovery = decideRecovery({ hoursSince: hoursSince + 24, lastHard, lastLong, loadRatio, loadStatus: load.status, spike, streakDays });
 
     const activeDays14 = new Set(within(14).map(r => format(startOf(r), 'yyyy-MM-dd'))).size;
 
@@ -603,7 +675,7 @@ export function computeTrainingMetrics(routes, profile = {}, now = new Date()) {
         availableHours: profile.weeklyHours || null,
         shortHistory,
         // Training days in the profile ("mar, jue, sáb") set the number of sessions
-        sessionsPerWeek: profile.trainingDays ? profile.trainingDays.split(/[,;/]|\sy\s/).filter(d => d.trim()).length : null,
+        sessionsPerWeek: sessionsFromTrainingDays(profile.trainingDays),
     });
 
     // Today's session: what this week (Monday to now) already had
@@ -617,6 +689,8 @@ export function computeTrainingMetrics(routes, profile = {}, now = new Date()) {
         longDoneThisWeek: thisWeek.some(r => minutesOf(r) >= plan.longestRideHours * 60 * 0.8),
         hardPerWeek: plan.hardSessionsPerWeek,
         trainedToday: differenceInCalendarDays(now, startOf(last)) === 0,
+        nextRecovery,
+        dayAfterLast: differenceInCalendarDays(now, startOf(last)) === 1,
     });
 
     // Goal context
@@ -656,6 +730,7 @@ export function computeTrainingMetrics(routes, profile = {}, now = new Date()) {
             durationVsTypical,
             hard: lastHard,
             long: lastLong,
+            load: Math.round(sessionLoad(last, opts)),
             decoupling: decoupling(last.points, last.summary),
             steady: isSteady(last),
         },
