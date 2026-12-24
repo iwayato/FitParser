@@ -11,7 +11,8 @@ const G = 9.80665;
 const DRIVETRAIN_EFFICIENCY = 0.97;
 const MAX_PLAUSIBLE_WATTS = 2000;
 const STOPPED_SPEED_MS = 2 / 3.6;     // below 2 km/h counts as stopped
-const MAX_GAP_S = 5;                  // larger gaps are auto-pause, not riding
+const SHORT_GAP_S = 5;                // up to here, consecutive points are always riding
+const MAX_GAP_S = 30;                 // larger gaps are never riding
 const GRADE_HALF_SPAN_M = 15;         // grade is measured over ~30 m of road
 const MAX_GRADE = 0.25;
 
@@ -85,6 +86,18 @@ export function estimatePower(points, { riderWeight, bikeWeight, subSport }) {
     const speed = movingAverage(points.map(p => (p.speed != null ? p.speed / 3.6 : null)), 2);
     const altitude = movingAverage(points.map(p => p.altitude), 4);
 
+    // Whether the rider kept moving between points i-1 and i. Devices with smart
+    // recording leave gaps of several seconds while riding; in an auto-pause the
+    // distance barely changes, so it falls far short of what the speed implies.
+    const riding = points.map((p, i) => {
+        if (i === 0) return false;
+        const dt = t[i] - t[i - 1];
+        if (!(dt > 0) || dt > MAX_GAP_S) return false;
+        if (dt <= SHORT_GAP_S) return true;
+        const expected = (((points[i - 1].speed ?? 0) + (p.speed ?? 0)) / 2 / 3.6) * dt;
+        return expected > 0 && dist[i] - dist[i - 1] >= expected / 2;
+    });
+
     const power = new Array(n).fill(0);
 
     for (let i = 0; i < n; i++) {
@@ -104,11 +117,11 @@ export function estimatePower(points, { riderWeight, bikeWeight, subSport }) {
         grade = Math.max(-MAX_GRADE, Math.min(MAX_GRADE, grade));
         const theta = Math.atan(grade);
 
-        // Acceleration, ignored across auto-pause gaps.
+        // Acceleration, ignored across pauses.
         const prev = Math.max(0, i - 1);
         const next = Math.min(n - 1, i + 1);
         const dt = t[next] - t[prev];
-        const accel = dt > 0 && dt <= 2 * MAX_GAP_S && speed[next] != null && speed[prev] != null
+        const accel = dt > 0 && (prev === i || riding[i]) && (next === i || riding[next]) && speed[next] != null && speed[prev] != null
             ? (speed[next] - speed[prev]) / dt
             : 0;
 
@@ -121,12 +134,12 @@ export function estimatePower(points, { riderWeight, bikeWeight, subSport }) {
     }
 
     // Time-weighted average while moving (coasting counts as 0 W, like a power meter;
-    // stops and auto-pause gaps don't count).
+    // stops and pauses don't count).
     let energy = 0;
     let time = 0;
     for (let i = 1; i < n; i++) {
         const dt = t[i] - t[i - 1];
-        if (dt <= 0 || dt > MAX_GAP_S || speed[i] == null || speed[i] < STOPPED_SPEED_MS) continue;
+        if (!riding[i] || speed[i] == null || speed[i] < STOPPED_SPEED_MS) continue;
         energy += power[i] * dt;
         time += dt;
     }
