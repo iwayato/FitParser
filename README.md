@@ -57,7 +57,7 @@ Plug your GPS into your laptop, open the app, upload the `.fit` files (or drag a
 - **Summary**: training load, recovery, volume trend and today's session. These are computed by rules, so they work instantly and without any AI model. It also lists what data is missing for a conclusive analysis
 - **Coach analysis**: a local model explains your load, recovery and trend, and writes a 2-week plan. The app checks the plan against the computed targets and flags numbers that don't appear in your data
 - **Chat**: ask follow-up questions about the analysis
-- **Next 7 days**: a day-by-day plan you can rearrange and export to your calendar (`.ics`)
+- **7-day plan**: a checklist that stays put while you train. Rides you upload check off the session of their day, or the closest one if it was a rest day, and show how they compare with what was planned. If you skip a session or ride much harder than planned, it proposes changes for you to accept. You can rearrange it and export it to your calendar (`.ics`)
 - Optional profile: goal and date, weekly hours, training days, max heart rate and FTP
 - Uses [Ollama](https://ollama.com/) or, without it, a model in your browser. See [AI Coach setup](#ai-coach-setup)
 
@@ -77,7 +77,7 @@ Plug your GPS into your laptop, open the app, upload the `.fit` files (or drag a
 
 ## Privacy
 
-Your routes are stored in your browser's IndexedDB, and your coach profile and settings in localStorage. There is no backend: the app is a static site, and your rides are never uploaded.
+Your routes are stored in your browser's IndexedDB, and your coach profile, 7-day plan and settings in localStorage. There is no backend: the app is a static site, and your rides are never uploaded.
 
 The app does make these outside requests:
 
@@ -108,7 +108,7 @@ npm run dev
 
 ## AI Coach setup
 
-The Summary and Next 7 days tabs need no setup. For the written analysis and the chat, pick one:
+The Summary and 7-day plan tabs need no setup. For the written analysis and the chat, pick one:
 
 **Ollama (recommended)**: faster and more accurate.
 
@@ -141,7 +141,7 @@ A few pointers to get oriented:
 - **AI Coach**
   - Rule-based metrics: [`src/utils/trainingMetrics.js`](src/utils/trainingMetrics.js)
   - Prompt and answer checks: [`src/utils/trainingAnalyzer.js`](src/utils/trainingAnalyzer.js)
-  - 7-day planner: [`src/utils/weekPlanner.js`](src/utils/weekPlanner.js)
+  - 7-day plan: [`src/utils/weekPlanner.js`](src/utils/weekPlanner.js) lays it out, [`src/utils/weekProgress.js`](src/utils/weekProgress.js) saves it and matches rides to its sessions
   - Ollama client: [`src/utils/ollamaClient.js`](src/utils/ollamaClient.js)
   - UI: [`src/components/AICoachDialog.jsx`](src/components/AICoachDialog.jsx)
 - **Analysis dialogs** (over time, calendar and Wrapped) are in [`src/components/`](src/components/)

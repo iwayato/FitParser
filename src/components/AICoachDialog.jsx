@@ -20,6 +20,7 @@ import {
     Tabs,
 } from "@chakra-ui/react";
 import { useState, useEffect, useRef } from "react";
+import { isSameDay } from "date-fns";
 import {
     LuBrain, LuUserCog, LuTriangleAlert, LuGauge, LuBatteryCharging, LuTrendingUp,
     LuCalendarDays, LuTarget, LuInfo, LuRefreshCw, LuHeartPulse, LuCpu,
@@ -36,9 +37,11 @@ import {
     buildChatMessages,
     suggestedQuestions,
     applyTodayGuard,
+    fixWeekdays,
 } from "../utils/trainingAnalyzer";
 import { dataRequirements } from "../utils/dataRequirements";
-import { plannerStart, assignDays, parseTrainingDays, loadWeekEdits, weekPlanText, weekLabel } from "../utils/weekPlanner";
+import { weekPlanText, weekLabel } from "../utils/weekPlanner";
+import { createWeekPlan, loadWeekPlan, sameWeek, saveWeekPlan, weekProgress, statusTexts, withWeekPlan } from "../utils/weekProgress";
 import WeekPlanner from "./WeekPlanner";
 import { detectOllama, streamOllamaChat, loadOllamaSettings, saveOllamaSettings, unloadOllamaModel } from "../utils/ollamaClient";
 import { loadProfile, saveProfile, isProfileEmpty } from "../utils/coachProfile";
@@ -99,7 +102,8 @@ const Card = ({ children, ...props }) => (
 );
 
 const RecoveryCard = ({ recovery, today, last }) => {
-    const palette = RECOVERY_PALETTE[recovery.decision] || "gray";
+    const restByPlan = Boolean(today?.fromPlan && !today.done && today.kind === "descanso");
+    const palette = restByPlan ? "blue" : RECOVERY_PALETTE[recovery.decision] || "gray";
     return (
         <Card borderColor={`${palette}.muted`} bg={`${palette}.subtle`}>
             <HStack justify="space-between" align="start" gap={3}>
@@ -108,12 +112,12 @@ const RecoveryCard = ({ recovery, today, last }) => {
                         Hoy
                     </Text>
                     <Text fontSize="2xl" fontWeight="bold" lineHeight="short" _firstLetter={{ textTransform: "uppercase" }}>
-                        {today?.done ? "Listo por hoy" : recovery.decision}
+                        {today?.done ? "Listo por hoy" : restByPlan ? "descanso" : recovery.decision}
                     </Text>
                     <Text fontSize="sm" fontWeight="medium">
-                        {today && (today.kind !== "descanso" || today.done) ? today.text.charAt(0).toUpperCase() + today.text.slice(1) : recovery.detail}
+                        {today && (today.kind !== "descanso" || today.done || restByPlan) ? today.text.charAt(0).toUpperCase() + today.text.slice(1) : recovery.detail}
                     </Text>
-                    <Text fontSize="sm" color="fg.muted">Motivo: {recovery.reason}.</Text>
+                    {!restByPlan && <Text fontSize="sm" color="fg.muted">Motivo: {recovery.reason}.</Text>}
                 </VStack>
                 <Box color={`${palette}.fg`} fontSize="2xl" mt={1}><LuBatteryCharging /></Box>
             </HStack>
@@ -313,35 +317,6 @@ const OllamaNotice = ({ settings, status, onAnalyze, onBrowser, onRecheck, onSet
     );
 };
 
-/**
- * The 7 days after the analysis and the sessions they get: the coach's week 1
- * (which starts on the analysis day) without the session the "today" card
- * already prescribes for the analysis day.
- */
-function plannerFor(metrics) {
-    const start = plannerStart(metrics.now);
-    const t = metrics.today;
-    let split = metrics.plan.week1Split;
-    let taken = null;
-    // "descanso o muy suave" is optional and not one of the plan's sessions
-    if (t && !t.done && t.kind !== "descanso" && metrics.recovery?.decision !== "descanso o muy suave") {
-        const i = split.findIndex(s => s.kind === t.kind);
-        if (i >= 0 && split.length > 1) {
-            taken = split[i];
-            split = split.filter((_, j) => j !== i);
-        }
-    }
-    const hours = split.reduce((sum, s) => sum + s.hours, 0);
-    // Remount the planner (and drop moved days) when the days or the split change
-    const key = `${start.toISOString()}|${split.map(s => s.kind + s.hours).join(",")}`;
-    return { start, split, hours, taken, before: taken?.kind ?? null, key };
-}
-
-/** The planner's days: the ones the athlete moved, else the suggested ones. */
-const plannerDays = (planner, profile) =>
-    loadWeekEdits(planner.start, planner.split) ??
-    assignDays(planner.split, parseTrainingDays(profile.trainingDays), { start: planner.start, before: planner.before });
-
 /** "Semana 2 (6 h): …" from the analysis' plan section, without the label. */
 function coachWeekText(planText, n) {
     const part = (planText || "").split(/\s+(?=Semana \d)/).find(t => t.startsWith(`Semana ${n}`));
@@ -353,7 +328,11 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
     const [progress, setProgress] = useState(0);
     const [progressText, setProgressText] = useState("");
     const [isCached, setIsCached] = useState(false);
-    const [metrics, setMetrics] = useState(null);
+    const [ruleMetrics, setRuleMetrics] = useState(null);
+    // The 7-day plan is saved: it only changes when the athlete asks, not with each ride
+    const [weekPlan, setWeekPlan] = useState(loadWeekPlan);
+    const [analyzedPlan, setAnalyzedPlan] = useState(null); // plan the AI analysis talked about
+    const metrics = ruleMetrics && withWeekPlan(ruleMetrics, weekPlan);
     const [sections, setSections] = useState({});
     const [rawText, setRawText] = useState("");
     const [errorMsg, setErrorMsg] = useState("");
@@ -411,6 +390,11 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         return status;
     };
 
+    const changeWeekPlan = (next) => {
+        saveWeekPlan(next);
+        setWeekPlan(next);
+    };
+
     /** Rule-based metrics only (instant, no model): the AI analysis runs when asked for. */
     const prepare = (currentProfile = profile) => {
         stopChat();
@@ -427,12 +411,14 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         preparedRoutesRef.current = routes;
         setTab("summary");
         const request = buildCoachRequest(routes, { profile: currentProfile });
-        setMetrics(request?.metrics ?? null);
+        setRuleMetrics(request?.ruleMetrics ?? null);
         if (!request) {
             setErrorMsg("No hay datos de entrenamiento. Sube algunos archivos FIT primero.");
             setPhase("error");
             return;
         }
+        // The first plan is made on its own; the next ones, when the athlete asks
+        if (!weekPlan) changeWeekPlan(createWeekPlan(request.ruleMetrics, currentProfile));
         setPhase("ready");
         checkOllama();
     };
@@ -458,14 +444,15 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
             setPhase("analyzing");
 
             // Metrics are rule-based: show them right away, before the model answers
-            let request = buildCoachRequest(routes, { profile: currentProfile });
+            let request = buildCoachRequest(routes, { profile: currentProfile, weekPlan });
             if (!request) {
-                setMetrics(null);
+                setRuleMetrics(null);
                 setErrorMsg("No hay datos de entrenamiento. Sube algunos archivos FIT primero.");
                 setPhase("error");
                 return;
             }
-            setMetrics(request.metrics);
+            setRuleMetrics(request.ruleMetrics);
+            setAnalyzedPlan(weekPlan);
 
             // Prefer local Ollama; fall back to in-browser WebLLM with a compact prompt
             const ollama = await detectOllama(ollamaSettings);
@@ -475,7 +462,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                 setPhase("ready");
                 return;
             }
-            if (!ollama.available) request = buildCoachRequest(routes, { profile: currentProfile, compact: true });
+            if (!ollama.available) request = buildCoachRequest(routes, { profile: currentProfile, weekPlan, compact: true });
             requestRef.current = request;
 
             const finish = (raw, text, issues = raw.plan ? checkPlan(raw.plan, request.metrics.plan).issues : []) => {
@@ -578,13 +565,12 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         if (planFallback) notes.push("El plan del modelo no sumaba las horas indicadas; se reemplazó por el plan calculado por las reglas.");
         if (planIssues.length) notes.push(`El plan no cuadra con las pautas calculadas: ${planIssues.join("; ")}.`);
         if (unverified.length) notes.push(`Números que no aparecen en los datos (podrían ser inventados): ${unverified.map(u => `${u.value} (${u.section})`).join(", ")}.`);
-        const plannerNow = metrics?.plan && plannerFor(metrics);
-        const plannerWeekDays = plannerNow && plannerDays(plannerNow, profile);
+        const progress = weekPlan && ruleMetrics && weekProgress(weekPlan, ruleMetrics);
         const messages = buildChatMessages({
             facts: requestRef.current.facts, sections, rawText, notes,
-            planner: plannerNow && {
-                label: weekLabel(plannerNow.start),
-                text: weekPlanText(plannerNow.start, plannerWeekDays, { hrMax: metrics.hrMaxReliable ? metrics.opts?.hrMax : null }),
+            planner: progress && !progress.ended && {
+                label: weekLabel(progress.start),
+                text: weekPlanText(progress.start, weekPlan.week, { hrMax: metrics.hrMaxReliable ? metrics.opts?.hrMax : null }, statusTexts(progress)),
             },
         }, history);
         let reply = "";
@@ -616,6 +602,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
             chatAbortRef.current = null;
             setChatStreaming(null);
         }
+        reply = fixWeekdays(reply, new Date());
         if (reply.trim()) setChat(h => [...h, { role: "assistant", content: reply.trim(), ...(stopped && { stopped: true }) }]);
         else if (stopped) setChat(h => [...h, { role: "assistant", content: "…", stopped: true }]);
     };
@@ -647,13 +634,32 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
     }, [open, busy]);
 
     // On open, show the rule-based metrics. An analysis (and its chat) is kept while
-    // the routes stay the same; they're recomputed when routes were added, edited or deleted.
+    // the routes stay the same; they're recomputed when routes were added, edited or deleted,
+    // or on another day (today's session and the plan's progress depend on the date).
     useEffect(() => {
-        if (open && (phase === "idle" || preparedRoutesRef.current !== routes) && !busy) prepare();
+        const stale = phase === "idle" || preparedRoutesRef.current !== routes || (ruleMetrics && !isSameDay(ruleMetrics.now, new Date()));
+        if (open && stale && !busy) prepare();
         // Ollama may have been opened (or closed) since the last check
         else if (open && phase === "ready") checkOllama();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [open]);
+
+    // Left open overnight: update today's session and the plan's progress when coming
+    // back. An analysis on screen isn't discarded; it's updated when the coach reopens.
+    useEffect(() => {
+        if (!open || phase !== "ready") return;
+        const refresh = () => {
+            if (document.visibilityState === "visible" && ruleMetrics && !isSameDay(ruleMetrics.now, new Date())) {
+                setRuleMetrics(buildCoachRequest(routes, { profile })?.ruleMetrics ?? null);
+            }
+        };
+        document.addEventListener("visibilitychange", refresh);
+        window.addEventListener("focus", refresh);
+        return () => {
+            document.removeEventListener("visibilitychange", refresh);
+            window.removeEventListener("focus", refresh);
+        };
+    }, [open, phase, ruleMetrics, routes, profile]);
 
     // Show the latest message when the chat panel is expanded
     useEffect(() => {
@@ -661,7 +667,6 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
     }, [chatOpen]);
 
     const requirements = metrics ? dataRequirements(metrics) : null;
-    const planner = metrics?.plan && plannerFor(metrics);
     const showHrCta = Boolean(metrics && !metrics.hrMaxReliable && !profile.maxHeartRate);
     const showSections = phase === "analyzing" || phase === "done";
     const chatPlaceholder = phase === "error"
@@ -738,8 +743,8 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                                 <LuSparkles /> <Box as="span" display={{ base: "none", sm: "inline" }}>Análisis del coach</Box><Box as="span" display={{ base: "inline", sm: "none" }}>Análisis</Box>
                                                 {(phase === "loading" || phase === "analyzing") && <Spinner size="xs" />}
                                             </Tabs.Trigger>
-                                            {planner && (
-                                                <Tabs.Trigger value="planner"><LuCalendarDays /> <Box as="span" display={{ base: "none", sm: "inline" }}>Próximos </Box>7 días
+                                            {weekPlan && (
+                                                <Tabs.Trigger value="planner"><LuCalendarDays /> <Box as="span" display={{ base: "none", sm: "inline" }}>Plan de 7 días</Box><Box as="span" display={{ base: "inline", sm: "none" }}>7 días</Box>
                                                 </Tabs.Trigger>
                                             )}
                                         </Tabs.List>
@@ -760,14 +765,13 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                             onSave={handleSaveOllama}
                                             onCancel={() => setView("analysis")}
                                         />
-                                    ) : tab === "planner" && planner ? (
+                                    ) : tab === "planner" && weekPlan && ruleMetrics ? (
                                         <WeekPlanner
-                                            key={planner.key}
-                                            plan={planner}
-                                            metrics={metrics}
-                                            routes={routes}
+                                            plan={weekPlan}
+                                            metrics={ruleMetrics}
                                             profile={profile}
-                                            coachText={phase === "done" ? coachWeekText(sections.plan, 1) : null}
+                                            coachText={phase === "done" && analyzedPlan?.start === weekPlan.start && sameWeek(analyzedPlan.week, weekPlan.week) ? coachWeekText(sections.plan, 1) : null}
+                                            onChange={changeWeekPlan}
                                             onEditProfile={() => setView("profile")}
                                         />
                                     ) : tab === "summary" || !metrics ? (

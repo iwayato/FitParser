@@ -424,9 +424,12 @@ export function describeSplit(split) {
 export function todaySession({ trainedToday = false, nextRecovery, ...opts }) {
     if (!trainedToday) return { ...pickSession(opts), done: false };
     // Tomorrow comes right after today's ride
-    const s = pickSession({ ...opts, recovery: nextRecovery ?? opts.recovery, dayAfterLast: true });
-    const next = s.kind === 'descanso' ? 'mañana descansa, sin entrenamiento' : `mañana: ${s.text}`;
-    return { ...s, done: true, next: s.text, text: `ya entrenaste hoy; descansa el resto del día y ${next}` };
+    return asTomorrow(pickSession({ ...opts, recovery: nextRecovery ?? opts.recovery, dayAfterLast: true }));
+}
+
+/** Word a session as tomorrow's, for when today's ride is already done. */
+export function asTomorrow(s) {
+    return { ...s, done: true, next: s.text, text: `ya entrenaste hoy; descansa el resto del día y mañana: ${s.text}` };
 }
 
 function pickSession({ recovery, split, lastHard, lastLong, hardDoneThisWeek, longDoneThisWeek, hardPerWeek, dayAfterLast = false }) {
@@ -738,6 +741,7 @@ export function computeTrainingMetrics(routes, profile = {}, now = new Date()) {
         activeDays14,
         load,
         recovery,
+        nextRecovery,
         today,
         plan,
         currentWeek,

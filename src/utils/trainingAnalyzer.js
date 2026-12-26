@@ -1,7 +1,8 @@
-import { format, differenceInCalendarDays } from 'date-fns';
+import { addDays, format, differenceInCalendarDays } from 'date-fns';
 import { es } from 'date-fns/locale';
 import { computeTrainingMetrics, decouplingReading, describeSplit, minutesOf, sessionLoad, startOf, r1, MIN_STEADY_DECOUPLING_RIDES } from './trainingMetrics';
 import { dataRequirements } from './dataRequirements';
+import { withWeekPlan } from './weekProgress';
 
 // Builds the AI coach request. Rules and output format go in the system message;
 // the user message carries only pre-computed facts. Decisions that can be made by
@@ -39,6 +40,8 @@ export const RESPONSE_SCHEMA = {
 };
 
 const fmtDay = (d) => format(d, 'EEE d MMM', { locale: es });
+const fmtLongDay = (d) => format(d, "EEEE d 'de' MMMM", { locale: es });
+const agoText = (days) => (days === 0 ? 'HOY' : days === 1 ? 'ayer' : `hace ${days} d`);
 const fmtWeek = (d) => format(d, 'd MMM', { locale: es });
 const signed = (n) => `${n >= 0 ? '+' : ''}${n}`;
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -56,7 +59,7 @@ function sessionLine(route, m) {
     const s = route.summary;
     const { hrMax, ftp } = m.opts;
     const parts = [
-        `${fmtDay(startOf(route))} (hace ${differenceInCalendarDays(m.now, startOf(route))} d)`,
+        `${fmtDay(startOf(route))} (${agoText(differenceInCalendarDays(m.now, startOf(route)))})`,
         s.sport || 'actividad',
         `${r1(s.totalDistance || 0)} km`,
         `${Math.round(minutesOf(route))} min`,
@@ -80,7 +83,10 @@ export function buildFacts(m, { compact = false } = {}) {
     const lines = [];
     const add = (s = '') => lines.push(s);
 
-    add(`HOY: ${fmtDay(m.now)}`);
+    // Written in full, here and next to today's session: small models guess the weekday otherwise
+    const todayName = fmtLongDay(m.now);
+    const tomorrowName = fmtLongDay(addDays(m.now, 1));
+    add(`HOY es ${todayName} de ${m.now.getFullYear()}. MAÑANA es ${tomorrowName}.`);
     if (m.shortHistory) {
         add(`AVISO: solo hay ${plural(m.sessionCount, 'sesión registrada', 'sesiones registradas')} en ${plural(m.historyDays, 'día', 'días')}. No hables de tendencias.`);
     }
@@ -103,7 +109,7 @@ export function buildFacts(m, { compact = false } = {}) {
 
     add('\nÚLTIMA SESIÓN:');
     add(sessionLine(m.last.route, m));
-    let ctx = `Terminó hace ${m.last.hoursSince} h.`;
+    let ctx = `Terminó ${m.today.done ? 'HOY, ' : ''}hace ${m.last.hoursSince} h.`;
     if (m.last.durationVsTypical) ctx += ` Duró ${m.last.durationVsTypical}× tu duración habitual (${m.last.typicalMin} min).`;
     ctx += ` Exigente: ${m.last.hard ? 'sí' : 'no'}. Larga: ${m.last.long ? 'sí' : 'no'}.`;
     if (m.last.decoupling) {
@@ -116,10 +122,13 @@ export function buildFacts(m, { compact = false } = {}) {
     }
     add(ctx);
     add(`Días seguidos entrenando: ${m.streakDays}. Días con actividad en los últimos 14: ${m.activeDays14}.`);
-    add(`Decisión de recuperación${m.today.done ? ' para el resto de hoy' : ''}: ${m.recovery.decision} (${m.recovery.detail}), porque ${m.recovery.reason}.`);
+    // "última sesión… hace menos de 24 h" reads as yesterday's
+    const reason = m.today.done ? m.recovery.reason.replace(/última sesión (.+) hace menos de \d+ h/, 'la sesión de HOY fue $1') : m.recovery.reason;
+    add(`Decisión de recuperación${m.today.done ? ' para el resto de hoy' : ''}: ${m.recovery.decision} (${m.recovery.detail}), porque ${reason}.`);
+    const noIntervals = m.today.kind === 'suave' || m.today.kind === 'larga' ? ' Es a ritmo continuo, sin series ni intervalos.' : '';
     add(m.today.done
-        ? `Sesión de hoy: ninguna, YA ENTRENÓ HOY (no digas que puede entrenar hoy). Sesión de mañana (decidida, no la cambies): ${m.today.next}.`
-        : `Sesión de hoy (decidida, no la cambies): ${m.today.text}.`);
+        ? `Sesión de hoy (${todayName}): ninguna, YA ENTRENÓ HOY (no digas que puede entrenar hoy). Sesión de mañana (${tomorrowName}; decidida, no la cambies): ${m.today.next}.${noIntervals}`
+        : `Sesión de hoy (${todayName}; decidida, no la cambies): ${m.today.text}.${noIntervals}`);
 
     add('\nCARGA:');
     add(m.loadMode === 'duración'
@@ -167,6 +176,11 @@ export function buildFacts(m, { compact = false } = {}) {
     add('Plan (ya suma el total; copia estas dos líneas y agrega a cada sesión qué hacer):');
     add(`Semana 1 (${p.week1Hours} h): ${describeSplit(p.week1Split)}.`);
     add(`Semana 2 (${p.week2Hours} h): ${describeSplit(p.week2Split)}.`);
+    if (m.weekPlan) {
+        add(`\nAVANCE DE LA SEMANA 1 (ya está en curso, ${m.weekPlan.label}; en el plan copia igual la línea "Semana 1" completa, con las sesiones cumplidas incluidas):`);
+        m.weekPlan.lines.forEach(l => add(`- ${l}`));
+        if (m.weekPlan.extraHours) add(`- Salidas fuera del plan: ${m.weekPlan.extraHours} h`);
+    }
 
     if (!m.shortHistory) {
         add('\nSEMANAS COMPLETAS (más reciente primero):');
@@ -209,18 +223,18 @@ ${format}`;
 // One worked example (Ollama only: it costs ~600 tokens). Its numbers don't match
 // any real scenario on purpose; it shows the expected tone and grounding.
 const EXAMPLE_FACTS = `EJEMPLO (otro deportista, solo formato)
-HOY: jue 6 mar
+HOY es jueves 6 de marzo de 2025. MAÑANA es viernes 7 de marzo.
 
 PERFIL:
 Objetivo: Subir el Alto de Las Palmas sin parar (en 31 días, 4 semanas)
 FC máxima: 186 lpm (perfil)
 
 ÚLTIMA SESIÓN:
-mié 5 mar (hace 1 d), cycling, 42 km, 95 min, 610 m desnivel, 26.5 km/h, FC media 141 lpm (76% máx), carga 285
+mié 5 mar (ayer), cycling, 42 km, 95 min, 610 m desnivel, 26.5 km/h, FC media 141 lpm (76% máx), carga 285
 Terminó hace 20 h. Duró 1.1× tu duración habitual (86 min). Exigente: no. Larga: no.
 Días seguidos entrenando: 1. Días con actividad en los últimos 14: 5.
 Decisión de recuperación: entrenar (puedes subir volumen o intensidad), porque carga reciente por debajo de tu base.
-Sesión de hoy (decidida, no la cambies): sesión de 1 h con intensidad en Z4–Z5 (4 × 4 min).
+Sesión de hoy (jueves 6 de marzo; decidida, no la cambies): sesión de 1 h con intensidad en Z4–Z5 (4 × 4 min).
 
 CARGA:
 Carga 7 días: 520 vs base semanal (promedio 4 semanas): 760. Ratio 0.7 → baja: estás entrenando menos que tu base habitual.
@@ -250,11 +264,14 @@ const EXAMPLE_ANSWER = {
  * compact: shorter facts for small-context models (WebLLM); also drops the worked example by default.
  * example: include the worked example (few-shot).
  * json: ask for JSON output (pair with RESPONSE_SCHEMA); otherwise "**Label**: text" lines.
- * @returns {{ messages, facts, metrics, requirements }} or null when there's no data
+ * weekPlan: the athlete's running 7-day plan, which takes the place of the computed week 1.
+ * @returns {{ messages, facts, metrics, ruleMetrics, requirements }} or null when there's no data
+ *   (ruleMetrics: the metrics without the plan applied)
  */
-export function buildCoachRequest(routes, { profile = {}, now = new Date(), compact = false, json = !compact, example = !compact } = {}) {
-    const metrics = computeTrainingMetrics(routes, profile, now);
-    if (!metrics) return null;
+export function buildCoachRequest(routes, { profile = {}, now = new Date(), weekPlan = null, compact = false, json = !compact, example = !compact } = {}) {
+    const ruleMetrics = computeTrainingMetrics(routes, profile, now);
+    if (!ruleMetrics) return null;
+    const metrics = withWeekPlan(ruleMetrics, weekPlan);
 
     const facts = buildFacts(metrics, { compact });
     const messages = [{ role: 'system', content: systemPrompt({ json }) }];
@@ -265,7 +282,7 @@ export function buildCoachRequest(routes, { profile = {}, now = new Date(), comp
         );
     }
     messages.push({ role: 'user', content: `DATOS REALES DEL DEPORTISTA\n${facts}` });
-    return { messages, facts, metrics, requirements: dataRequirements(metrics) };
+    return { messages, facts, metrics, ruleMetrics, requirements: dataRequirements(metrics) };
 }
 
 // ---------------------------------------------------------------------------
@@ -508,7 +525,7 @@ export function buildChatMessages({ facts, sections, rawText = '', notes = [], p
     const warnings = notes.length ? `\n\nAVISOS QUE LA APP MOSTRÓ BAJO EL ANÁLISIS:\n${notes.map(n => `- ${n}`).join('\n')}` : '';
     // The day-by-day week the app's planner shows (possibly moved by the athlete)
     const week = planner
-        ? `\n\nPLANIFICADOR DE LOS PRÓXIMOS 7 DÍAS, DEL ${planner.label.toUpperCase()} (lo que el deportista ve en la pestaña "Próximos 7 días"; ` +
+        ? `\n\nPLAN DE 7 DÍAS, DEL ${planner.label.toUpperCase()} (lo que el deportista ve en la pestaña "Plan de 7 días", con el estado de cada sesión entre corchetes; ` +
           `si pregunta qué hacer un día de esa semana, responde con esto y no lo cambies sin que lo pida):\n${planner.text}`
         : '';
     return [
@@ -519,18 +536,49 @@ export function buildChatMessages({ facts, sections, rawText = '', notes = [], p
     ];
 }
 
+const WEEKDAYS = 'lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo';
+// "hoy (sábado)", "mañana, domingo 27 de diciembre", "ayer fue jueves"; not "por la mañana" nor "pasado mañana"
+const DAY_REF_RE = new RegExp(
+    `(?<!\\b(?:la|cada|pasado)\\s)\\b(hoy|mañana|ayer)(\\s*\\(|,\\s*|\\s+(?:(?:es|fue|será)\\s+)?)(${WEEKDAYS})(?![\\p{L}])(\\s+\\d{1,2}(?:\\s+de\\s+\\p{L}+)?)?`, 'giu');
+
+/** Correct the weekday (and date) the model gives to today, tomorrow or yesterday. */
+export function fixWeekdays(text, now) {
+    return text.replace(DAY_REF_RE, (match, ref, link, day, date) => {
+        const real = addDays(now, { hoy: 0, mañana: 1, ayer: -1 }[ref.toLowerCase()]);
+        const name = format(real, 'EEEE', { locale: es });
+        const newDate = !date ? '' : format(real, date.includes(' de ') ? " d 'de' MMMM" : ' d', { locale: es });
+        return `${ref}${link}${day[0] === day[0].toUpperCase() ? name[0].toUpperCase() + name.slice(1) : name}${newDate}`;
+    });
+}
+
+const INTERVALS_RE = /\d\s*(?:×|x|series|repeticiones|intervalos)(?![\p{L}])/iu;
+
 /**
- * When the athlete already rode today, the model sometimes still writes "hoy toca…"
- * (copying the example). Reword it as the next session so it matches the rules.
+ * Last check of the answer against what the rules decided:
+ * - the weekday of today, tomorrow and yesterday,
+ * - when the athlete already rode today, the model sometimes still writes "hoy
+ *   toca…" (copying the example): reword it as the next session,
+ * - today's ride called yesterday's, when there was none yesterday,
+ * - intervals given for an easy or long session (also copied): use the rules' text.
  */
 export function applyTodayGuard(sections, metrics) {
-    const text = sections?.recuperacion;
-    if (!text || !metrics?.today?.done) return sections;
-    const fixed = text
-        .replace(/\bpuedes entrenar hoy\b/gi, 'Ya entrenaste hoy')
-        .replace(/\bhoy toca\b/gi, 'La próxima sesión es')
-        .replace(/\bhoy (haz|haces|harás)\b/gi, 'En la próxima sesión $1');
-    return fixed === text ? sections : { ...sections, recuperacion: fixed };
+    if (!sections || !metrics?.now) return sections;
+    const out = Object.fromEntries(Object.entries(sections).map(([k, v]) => [k, typeof v === 'string' ? fixWeekdays(v, metrics.now) : v]));
+    const { today, recovery } = metrics;
+    if (!out.recuperacion || !today) return out;
+    if (today.kind !== 'intensa' && INTERVALS_RE.test(out.recuperacion)) {
+        const text = today.text[0].toUpperCase() + today.text.slice(1);
+        out.recuperacion = `${text}. Decisión de recuperación${today.done ? ' para el resto de hoy' : ''}: ${recovery.decision} (${recovery.detail}), porque ${recovery.reason}.`;
+    }
+    else if (today.done) {
+        out.recuperacion = out.recuperacion
+            .replace(/\bpuedes entrenar hoy\b/gi, 'Ya entrenaste hoy')
+            .replace(/\bhoy toca\b/gi, 'La próxima sesión es')
+            .replace(/\bhoy (haz|haces|harás)\b/gi, 'En la próxima sesión $1');
+        const rodeYesterday = metrics.sorted?.some(r => differenceInCalendarDays(metrics.now, startOf(r)) === 1);
+        if (!rodeYesterday) out.recuperacion = out.recuperacion.replace(/\b(sesión|salida|entrenamiento|ruta)((?:\s+(?:larga|exigente|intensa|dura|y))*) de ayer\b/gi, '$1$2 de hoy');
+    }
+    return out;
 }
 
 /** Starting questions shown before the first message. */

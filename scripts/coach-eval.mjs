@@ -10,6 +10,8 @@
 
 import { createServer } from 'vite';
 import { SCENARIOS, NOW, DEFAULT_PROFILE, checkMetrics } from './coachScenarios.js';
+import { checkWeekPlan } from './weekPlanChecks.js';
+import { checkAnswerGuard } from './answerGuardChecks.js';
 
 const args = process.argv.slice(2);
 const useLLM = args.includes('--llm');
@@ -52,6 +54,20 @@ try {
         if (fails.length) { failed++; fails.forEach(f => console.log(`   ✗ ${f}`)); }
         else console.log('   ✓ ok');
         console.log();
+    }
+
+    if (!only) {
+        const analyzer = await server.ssrLoadModule('/src/utils/trainingAnalyzer.js');
+        const checks = [
+            ...checkWeekPlan(await server.ssrLoadModule('/src/utils/weekProgress.js'), buildCoachRequest).map(c => ({ ...c, name: `plan de 7 días: ${c.name}` })),
+            ...checkAnswerGuard(analyzer),
+        ];
+        for (const { name, fails } of checks) {
+            console.log(`━━ ${name}`);
+            if (fails.length) { failed++; fails.forEach(f => console.log(`   ✗ ${f}`)); }
+            else console.log('   ✓ ok');
+            console.log();
+        }
     }
 
     for (const sc of SCENARIOS.filter(s => !only || s.id === only)) {
