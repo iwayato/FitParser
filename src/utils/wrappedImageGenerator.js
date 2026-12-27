@@ -1,4 +1,5 @@
 import { formatNumber, formatRecordValue } from './wrappedStats';
+import { saveFile } from './saveFile';
 
 const W = 1080;
 const H = 1920;
@@ -198,9 +199,9 @@ export async function generateWrappedImage(wrapped) {
 
 /**
  * Opens the native share sheet on touch devices (handy for posting as a story),
- * otherwise downloads the image.
+ * otherwise saves the image to a file.
  * @param {File} file - PNG file to share
- * @returns {Promise<'shared' | 'cancelled' | 'downloaded'>}
+ * @returns {Promise<'shared' | 'cancelled' | 'saved'>}
  */
 export async function shareWrappedImage(file) {
     const isTouchDevice = window.matchMedia?.('(pointer: coarse)').matches;
@@ -210,17 +211,9 @@ export async function shareWrappedImage(file) {
             return 'shared';
         } catch (error) {
             if (error?.name === 'AbortError') return 'cancelled';
-            // Any other failure (e.g. lost user activation): fall back to download
+            // Any other failure (e.g. lost user activation): fall back to a file
         }
     }
 
-    const url = URL.createObjectURL(file);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = file.name;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    return 'downloaded';
+    return saveFile(file, file.name);
 }

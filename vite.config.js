@@ -15,6 +15,8 @@ export default defineConfig({
             },
         }),
     ],
-    server: { host: true, headers: coopCoepHeaders },
+    server: { host: true, headers: coopCoepHeaders, watch: { ignored: ['**/src-tauri/**'] } },
+    // Only scan the app's page, not the HTML files Tauri generates in src-tauri/target
+    optimizeDeps: { entries: ['index.html'] },
     preview: { headers: coopCoepHeaders },
 })

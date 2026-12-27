@@ -10,6 +10,8 @@ import { dayName, describeSession, fmtH, weekWarnings, weekLabel, weekToIcs, par
 import { adjustWeek, createWeekPlan, EXTRA, pinRides, sameWeek, STATUS_LABEL, weekProgress, weekSuggestions } from "../utils/weekProgress";
 import { minutesOf } from "../utils/trainingMetrics";
 import { routeKey } from "../utils/routeStorage";
+import { saveFile } from "../utils/saveFile";
+import { toaster } from "./ui/toaster";
 
 const KIND = {
     larga: { label: "Larga", palette: "blue" },
@@ -30,16 +32,15 @@ const fmtMinutes = (m) => fmtH(m / 60);
 const capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-function downloadIcs(start, week, opts) {
+async function downloadIcs(start, week, opts) {
     const blob = new Blob([weekToIcs(start, week, opts)], { type: "text/calendar;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `plan-7-dias-${format(start, "yyyy-MM-dd")}.ics`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    try {
+        await saveFile(blob, `plan-7-dias-${format(start, "yyyy-MM-dd")}.ics`);
+    }
+    catch (error) {
+        console.error(error);
+        toaster.create({ title: "No se pudo guardar el calendario", type: "error", duration: 4000 });
+    }
 }
 
 /** A ride of the week and the session it counts for, which can be corrected. */

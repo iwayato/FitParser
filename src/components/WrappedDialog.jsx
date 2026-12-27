@@ -488,8 +488,8 @@ const SummarySlide = ({ data, onReplay }) => {
         setSharing(true);
         try {
             const result = await shareWrappedImage(file);
-            if (result === 'downloaded') {
-                toaster.create({ title: 'Image downloaded', type: 'success', duration: 2500 });
+            if (result === 'saved') {
+                toaster.create({ title: 'Image saved', type: 'success', duration: 2500 });
             }
         } catch {
             toaster.create({ title: 'Could not share image', type: 'error', duration: 3000 });

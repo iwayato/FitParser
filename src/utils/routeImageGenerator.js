@@ -1,4 +1,5 @@
 import { secondsToHHMM, formatDate } from './otherParsers';
+import { saveFile } from './saveFile';
 
 const W = 1080;
 const H = 1080;
@@ -240,15 +241,7 @@ export async function shareRouteImage(route) {
 
     const blob = await blobPromise;
 
-    // Fallback: download the image
+    // Fallback: save the image to a file
     const safeName = (route.routeName || 'route').replace(/[^a-z0-9_-]/gi, '_');
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${safeName}.png`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    return 'downloaded';
+    return saveFile(blob, `${safeName}.png`);
 }

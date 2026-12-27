@@ -1,4 +1,5 @@
 import { format } from 'date-fns';
+import { saveFile } from './saveFile';
 import { COLUMNS, sortValue } from './routeColumns';
 import { fmtDateTime, fmtNumber, splitDuration } from './format';
 
@@ -38,7 +39,8 @@ export async function exportTableExcel(routes) {
     const columns = COLUMNS.map((col, i) => ({
         width: col.key === 'routeName' ? 32 : Math.max(17, header[i].value.length + 2),
     }));
-    await writeExcelFile([header, ...rows], { columns, sheet: 'Routes', stickyRowsCount: 1 }).toFile(fileName('xlsx'));
+    const blob = await writeExcelFile([header, ...rows], { columns, sheet: 'Routes', stickyRowsCount: 1 }).toBlob();
+    await saveFile(blob, fileName('xlsx'));
 }
 
 // The PDF's built-in font only has Western European characters. Some locales
@@ -96,5 +98,5 @@ export async function exportTablePdf(routes, query = '') {
         doc.setPage(i);
         doc.text(`${i} / ${pages}`, width - margin, height - 7, { align: 'right' });
     }
-    doc.save(fileName('pdf'));
+    await saveFile(doc.output('blob'), fileName('pdf'));
 }

@@ -20,7 +20,7 @@ import {
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isSameMonth } from "date-fns";
 import {
-    LuChartLine, LuCalendar, LuBrain, LuUpload, LuDownload, LuRefreshCw, LuSparkles, LuBike, LuDatabase, LuSearchX,
+    LuChartLine, LuCalendar, LuBrain, LuUpload, LuDownload, LuSparkles, LuBike, LuDatabase, LuSearchX,
     LuArrowDownWideNarrow, LuArrowUpNarrowWide, LuFileUp, LuFileSpreadsheet, LuFileText,
 } from "react-icons/lu";
 import { CiImport } from "react-icons/ci";
@@ -38,12 +38,11 @@ import RouteList from "./components/RouteList";
 import RouteDetailDialog from "./components/RouteDetailDialog";
 import EditRouteDialog from "./components/EditRouteDialog";
 
-// Feature dialogs pull in heavy code (charts, WebLLM, QR, canvas): load each
+// Feature dialogs pull in heavy code (charts, WebLLM, canvas): load each
 // one the first time it is opened instead of on startup
 const TimeBasedAnalysisDialog = lazy(() => import("./components/TimeBasedAnalysisDialog"));
 const CalendarDialog = lazy(() => import("./components/CalendarDialog"));
 const AICoachDialog = lazy(() => import("./components/AICoachDialog"));
-const SyncDialog = lazy(() => import("./components/SyncDialog"));
 const WrappedDialog = lazy(() => import("./components/WrappedDialog"));
 
 const TOOLS = [
@@ -440,9 +439,6 @@ const App = () => {
                             <MenuItem value="import" onClick={() => jsonUploadRef.current?.click()}>
                                 <CiImport /> Import backup
                             </MenuItem>
-                            <MenuItem value="sync" onClick={() => openToolDialog("sync")}>
-                                <LuRefreshCw /> Sync with another device
-                            </MenuItem>
                         </MenuContent>
                     </MenuRoot>
                     <Button size="sm" colorPalette="teal" loading={uploading} loadingText={uploadProgress?.total > 1 ? `Reading ${uploadProgress.done + 1}/${uploadProgress.total}` : "Uploading"} onClick={() => fitUploadRef.current?.click()}>
@@ -528,7 +524,7 @@ const App = () => {
                     <EmptyState
                         icon={<LuBike />}
                         title="No routes yet"
-                        description="Upload or drag here the .fit files from your bike computer or watch, or import a backup. Everything stays in this browser."
+                        description="Upload or drag here the .fit files from your bike computer or watch, or import a backup. Everything stays on this device."
                     >
                         <Button colorPalette="teal" loading={uploading} onClick={() => fitUploadRef.current?.click()}><LuUpload /> Upload FIT files</Button>
                         <Button variant="outline" loading={importing} onClick={() => jsonUploadRef.current?.click()}><CiImport /> Import backup</Button>
@@ -574,11 +570,6 @@ const App = () => {
             )}
             {mountedTools.has("wrapped") && (
                 <Suspense fallback={null}><WrappedDialog routes={allRoutes} {...toolProps("wrapped")} /></Suspense>
-            )}
-            {mountedTools.has("sync") && (
-                <Suspense fallback={null}>
-                    <SyncDialog open={openTool === "sync"} onClose={() => setOpenTool(null)} onSyncDone={reloadRoutes} />
-                </Suspense>
             )}
 
             <EditRouteDialog

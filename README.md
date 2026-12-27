@@ -1,8 +1,8 @@
-# FIT File Viewer
+# My Bike Routes
 
-A browser-based tool to visualize and analyze cycling routes from `.fit` files — built out of frustration with a $30 GPS and a sync app that never worked.
+A desktop app to visualize and analyze cycling routes from `.fit` files — built out of frustration with a $30 GPS and a sync app that never worked. It runs on your computer, with no account and no server.
 
-**[→ Live demo](https://bike-routes.vercel.app/)**
+**[→ Install it](#install)**
 
 ## The problem
 
@@ -32,6 +32,8 @@ I have since moved to a Garmin Edge 540, and the app grew with it: it now also s
 
 Plug your GPS into your laptop, open the app, upload the `.fit` files (or drag and drop them) and the app will show the new routes. No account, no cloud sync, and your ride files are never uploaded anywhere.
 
+On macOS, recent Garmin devices such as the Edge 540 don't show up as a drive. Copy the files with an MTP client such as [OpenMTP](https://openmtp.ganeshrvel.com/) first.
+
 **Route library**
 - List of all your rides, sortable by date, distance, moving time, avg speed, ascent, avg heart rate, max speed, calories and elapsed time
 - Upload several `.fit` files at once; routes you already have are skipped
@@ -59,14 +61,7 @@ Plug your GPS into your laptop, open the app, upload the `.fit` files (or drag a
 - **Chat**: ask follow-up questions about the analysis
 - **7-day plan**: a checklist that stays put while you train. Rides you upload check off the session of their day, or the closest one if it was a rest day, and show how they compare with what was planned. If you skip a session or ride much harder than planned, it proposes changes for you to accept. You can rearrange it and export it to your calendar (`.ics`)
 - Optional profile: goal and date, weekly hours, training days, max heart rate and FTP
-- Uses [Ollama](https://ollama.com/) or, without it, a model in your browser. See [AI Coach setup](#ai-coach-setup)
-
-**Device sync** *(no server, no account)*
-- Sync routes between devices over your local WiFi using WebRTC P2P
-- Works entirely in the browser — route data never leaves your network
-- QR-code based handshake: laptop shows a QR, phone scans it, phone shows a QR, laptop scans it, done
-- Only sends routes the receiving device doesn't already have (diff by activity timestamp)
-- Handles large routes automatically via chunked transfer
+- Uses [Ollama](https://ollama.com/) or, without it, a smaller model that runs inside the app. See [AI Coach setup](#ai-coach-setup)
 
 **Data management**
 - Export the table to Excel (`.xlsx`) or PDF, with your current search and sort order
@@ -77,34 +72,52 @@ Plug your GPS into your laptop, open the app, upload the `.fit` files (or drag a
 
 ## Privacy
 
-Your routes are stored in your browser's IndexedDB, and your coach profile, 7-day plan and settings in localStorage. There is no backend: the app is a static site, and your rides are never uploaded.
+Everything stays on your computer: your routes in the app's IndexedDB, and your coach profile, 7-day plan and settings in its localStorage. There is no backend, and your rides are never uploaded. That also means there is no other copy, so export a backup from time to time.
 
 The app does make these outside requests:
 
 - **Map tiles** come from OpenStreetMap France, so that server can see which map areas you view
-- **Leaflet** (the map library) is also loaded from the unpkg CDN
-- **The in-browser AI model** is downloaded the first time you use it
+- **The built-in AI model** is downloaded the first time you use it
 
 The AI Coach sends your training data only to the Ollama server you configure, which is your own machine by default.
 
 ## Tech stack
 
+- [Tauri](https://tauri.app/) (desktop app)
 - React + Vite
 - Chakra UI
 - Leaflet (maps)
 - [fit-file-parser](https://github.com/jimmykane/fit-parser)
 - Recharts (charts)
 - write-excel-file and jsPDF (table export)
-- Ollama (local AI) and [WebLLM](https://webllm.mlc.ai/) (in-browser AI)
+- Ollama (local AI) and [WebLLM](https://webllm.mlc.ai/) (built-in AI)
 
-## Run locally
+## Install
 
-Requires Node.js 20.19+ or 22.12+.
+There are no prebuilt downloads: you build the app yourself. Only tested on macOS (Apple Silicon). You need:
+
+- Node.js 20.19+ or 22.12+
+- [Rust](https://rustup.rs/) 1.92+
+- Xcode command line tools: `xcode-select --install`
 
 ```bash
 npm install
-npm run dev
+npm run desktop:build
+ditto "src-tauri/target/release/bundle/macos/My Bike Routes.app" "/Applications/My Bike Routes.app"
 ```
+
+To update, close the app, pull the changes and run the same commands. Your routes are kept, since they are stored outside the app.
+
+If you used the app in a browser before, bring your routes with **Data → Export backup** there and **Data → Import backup** here. The coach profile, the 7-day plan and the settings aren't part of the backup.
+
+## Development
+
+```bash
+npm run desktop   # desktop app with hot reload
+npm run dev       # only the interface, in the browser (doesn't need Rust)
+```
+
+Each one keeps its own data, separate from the installed app.
 
 ## AI Coach setup
 
@@ -114,26 +127,14 @@ The Summary and 7-day plan tabs need no setup. For the written analysis and the 
 
 1. Install [Ollama](https://ollama.com/) and open it
 2. Download the default model: `ollama pull qwen3:8b`
-3. If you use the live demo instead of localhost, allow its origin and restart Ollama. On macOS:
 
-   ```bash
-   launchctl setenv OLLAMA_ORIGINS "https://bike-routes.vercel.app"
-   ```
+You can change the server URL and model in the coach's settings. The `VITE_OLLAMA_URL` and `VITE_OLLAMA_MODEL` environment variables set the defaults when building.
 
-You can change the server URL and model in the coach's settings. When running locally, `VITE_OLLAMA_URL` and `VITE_OLLAMA_MODEL` set the defaults.
-
-**In-browser model**: nothing to install, but slower and less accurate. It runs Phi-3.5-mini-instruct through WebLLM and downloads ~2.3 GB the first time. To use another [WebLLM model](https://github.com/mlc-ai/web-llm?tab=readme-ov-file#built-in-models), change `MODEL_ID` in [`src/components/AICoachDialog.jsx`](src/components/AICoachDialog.jsx).
+**Built-in model**: nothing to install, but slower and less accurate. It runs Phi-3.5-mini-instruct through WebLLM and downloads ~2.3 GB the first time. To use another [WebLLM model](https://github.com/mlc-ai/web-llm?tab=readme-ov-file#built-in-models), change `MODEL_ID` in [`src/components/AICoachDialog.jsx`](src/components/AICoachDialog.jsx).
 
 ## Contributing
 
-PRs are welcome. The stack is React + Vite, so the setup is straightforward:
-
-```bash
-npm install
-npm run dev
-```
-
-A few pointers to get oriented:
+PRs are welcome. See [Development](#development) to run the app. A few pointers to get oriented:
 
 - **Route data** is read from `.fit` files in [`src/utils/fitParser.js`](src/utils/fitParser.js) and persisted to IndexedDB via [`src/utils/routeStorage.js`](src/utils/routeStorage.js)
 - **Main screen and actions** live in [`src/App.jsx`](src/App.jsx), and the route list in [`src/components/RouteList.jsx`](src/components/RouteList.jsx)
@@ -145,7 +146,7 @@ A few pointers to get oriented:
   - Ollama client: [`src/utils/ollamaClient.js`](src/utils/ollamaClient.js)
   - UI: [`src/components/AICoachDialog.jsx`](src/components/AICoachDialog.jsx)
 - **Analysis dialogs** (over time, calendar and Wrapped) are in [`src/components/`](src/components/)
-- **Device sync** — WebRTC signaling and SDP encoding in [`src/utils/webrtcSync.js`](src/utils/webrtcSync.js), UI flow in [`src/components/SyncDialog.jsx`](src/components/SyncDialog.jsx)
+- **Desktop app**: the Tauri project is in [`src-tauri/`](src-tauri/), and saving files (system dialog, or a download in the browser) in [`src/utils/saveFile.js`](src/utils/saveFile.js)
 
 Before opening a PR, run the linter. If you touched the coach, also run its evaluation on synthetic training scenarios:
 

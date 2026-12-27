@@ -149,7 +149,7 @@ export function structureFitData(data) {
 
     // The raw parser output is intentionally not kept: nothing reads it, and on
     // Garmin files it is several times larger than the route itself, which bloats
-    // IndexedDB, JSON export and device sync.
+    // IndexedDB and the JSON export.
     return { summary, points, laps };
 }
 

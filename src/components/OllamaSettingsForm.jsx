@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Box, Button, Code, HStack, Input, NativeSelect, Spinner, Switch, Text, VStack } from "@chakra-ui/react";
 import { LuCircleCheck, LuCircleX, LuPlugZap } from "react-icons/lu";
+import { isTauri } from "@tauri-apps/api/core";
 import { DEFAULT_OLLAMA_SETTINGS, listOllamaModels } from "../utils/ollamaClient";
 
 const Field = ({ label, hint, children }) => (
@@ -13,8 +14,8 @@ const Field = ({ label, hint, children }) => (
 
 const fmtSize = (bytes) => (bytes ? `${(bytes / 1e9).toFixed(1)} GB` : "");
 
-// Ollama accepts localhost origins by default; any other origin must be allowed explicitly
-const isLocalOrigin = () => /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/.test(window.location.origin);
+// Ollama accepts localhost and the desktop app by default; any other origin must be allowed explicitly
+const isAllowedOrigin = () => isTauri() || /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?$/.test(window.location.origin);
 
 /** Ollama connection settings: server URL, model and whether to use it at all. */
 const OllamaSettingsForm = ({ settings, onSave, onCancel }) => {
@@ -85,7 +86,7 @@ const OllamaSettingsForm = ({ settings, onSave, onCancel }) => {
                     </HStack>
                     <VStack align="stretch" gap={2} color="fg.muted" fontSize="xs">
                         <Text>Revisa que Ollama esté abierto, o inícialo con <Code size="sm">ollama serve</Code>.</Text>
-                        {!isLocalOrigin() && (
+                        {!isAllowedOrigin() && (
                             <Text>
                                 Esta página no está en localhost, así que Ollama debe permitir su origen. En macOS:{" "}
                                 <Code size="sm" wordBreak="break-all">launchctl setenv OLLAMA_ORIGINS "{window.location.origin}"</Code>{" "}

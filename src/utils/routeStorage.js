@@ -1,5 +1,7 @@
 // IndexedDB Storage for Bike Routes
-// No dependencies needed - uses native browser IndexedDB API
+// Uses the native browser IndexedDB API directly
+
+import { saveFile } from './saveFile';
 
 const DB_NAME = 'BikeRoutesDB';
 const DB_VERSION = 2;
@@ -9,7 +11,7 @@ const STORE_NAME = 'routes';
 // the parser didn't extract before). Never fields the user can edit.
 const ENRICHABLE_FIELDS = ['deviceMaxHeartRate', 'deviceThresholdHeartRate', 'deviceRestingHeartRate', 'deviceFtp'];
 
-// Stable identity for a route, used to dedupe during sync and import. startTime
+// Stable identity for a route, used to dedupe during upload and import. startTime
 // alone can be missing or (rarely) collide, so pair it with the rounded distance.
 // Routes edited by the user keep their original identity in `originalSummary`,
 // so corrections don't cause duplicates.
@@ -238,8 +240,8 @@ class RouteStorage {
         const route = await this.getRouteById(id);
         if (!route) throw new Error('Route not found');
 
-        // Remember the original identity before the first edit, so sync still
-        // recognizes the route after its date or distance are corrected
+        // Remember the original identity before the first edit, so uploads and imports
+        // still recognize the route after its date or distance are corrected
         if (!route.originalSummary && ('startTime' in summary || 'totalDistance' in summary)) {
             route.originalSummary = {
                 startTime: route.summary?.startTime,
@@ -267,20 +269,12 @@ class RouteStorage {
     }
 
     /**
-     * Download every route as a JSON backup (compact: indentation would add ~40% to a file of tens of MB).
+     * Save every route as a JSON backup (compact: indentation would add ~40% to a file of tens of MB).
      */
     async exportAllRoutes() {
         const routes = await this.getAllRoutes();
         const blob = new Blob([JSON.stringify(routes)], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `bike-routes-${new Date().toISOString().slice(0, 10)}.json`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        // Revoking right away can cancel the download in Safari and Firefox
-        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        await saveFile(blob, `bike-routes-${new Date().toISOString().slice(0, 10)}.json`);
     }
 
     /**

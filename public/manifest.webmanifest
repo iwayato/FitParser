@@ -1,7 +1,7 @@
 {
   "name": "My Bike Routes",
   "short_name": "Bike Routes",
-  "description": "View, analyze and sync your bike routes from FIT files.",
+  "description": "View and analyze your bike routes from FIT files.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
