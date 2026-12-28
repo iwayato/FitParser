@@ -1,6 +1,6 @@
 [package]
 name = "bike-routes"
-version = "2.0.0"
+version = "2.1.0"
 description = "Desktop app for My Bike Routes"
 license = "MIT"
 edition = "2024"
