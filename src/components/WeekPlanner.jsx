@@ -12,6 +12,7 @@ import { minutesOf } from "../utils/trainingMetrics";
 import { routeKey } from "../utils/routeStorage";
 import { saveFile } from "../utils/saveFile";
 import { toaster } from "./ui/toaster";
+import SessionReview from "./SessionReview";
 
 const KIND = {
     larga: { label: "Larga", palette: "blue" },
@@ -105,10 +106,11 @@ const SuggestionCard = ({ suggestions, plan, adjusted, start, onAdjust, onKeep }
  * @param {Object} props.metrics - computeTrainingMetrics output, without the plan applied
  * @param {Object} props.profile - coach profile (training days)
  * @param {string} [props.coachText] - what the AI analysis said about this week
+ * @param {Function} [props.commentFor] - (progress, day) => props of the model's comment on that day's session
  * @param {Function} props.onChange - (plan) => void, saves the plan
  * @param {Function} props.onEditProfile
  */
-export default function WeekPlanner({ plan, metrics, profile, coachText, onChange, onEditProfile }) {
+export default function WeekPlanner({ plan, metrics, profile, coachText, commentFor, onChange, onEditProfile }) {
     const [confirmNew, setConfirmNew] = useState(false);
     const { week } = plan;
     const progress = weekProgress(plan, metrics);
@@ -315,6 +317,7 @@ export default function WeekPlanner({ plan, metrics, profile, coachText, onChang
                                         </NativeSelect.Root>
                                     )}
                                 </Stack>
+                                {entry?.review && <SessionReview review={entry.review} comment={commentFor?.(progress, d)} />}
                                 {entry?.rides.map(rideRow)}
                                 {extras.map(x => rideRow(x.route))}
                             </VStack>

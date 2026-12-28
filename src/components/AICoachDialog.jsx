@@ -40,9 +40,14 @@ import {
     fixWeekdays,
 } from "../utils/trainingAnalyzer";
 import { dataRequirements } from "../utils/dataRequirements";
-import { weekPlanText, weekLabel } from "../utils/weekPlanner";
-import { createWeekPlan, loadWeekPlan, sameWeek, saveWeekPlan, weekProgress, statusTexts, withWeekPlan } from "../utils/weekProgress";
+import { loadPowerSettings } from "../utils/powerSettings";
+import { dayName, describeSession, weekPlanText, weekLabel } from "../utils/weekPlanner";
+import { createWeekPlan, loadWeekPlan, sameWeek, saveWeekPlan, weekProgress, statusTexts, withWeekPlan, lastReviewed, reviewLines } from "../utils/weekProgress";
 import WeekPlanner from "./WeekPlanner";
+import SessionReview from "./SessionReview";
+import { buildSessionRequest, commentSession } from "../utils/sessionCoach";
+import { reviewText } from "../utils/sessionReview";
+import { routeKey } from "../utils/routeStorage";
 import { detectOllama, streamOllamaChat, loadOllamaSettings, saveOllamaSettings, unloadOllamaModel } from "../utils/ollamaClient";
 import { loadProfile, saveProfile, isProfileEmpty } from "../utils/coachProfile";
 import CoachProfileForm from "./CoachProfileForm";
@@ -130,6 +135,25 @@ const RecoveryCard = ({ recovery, today, last }) => {
     );
 };
 
+/** Review of the last session done of the 7-day plan. */
+const LastSessionCard = ({ plan, m, commentFor, onOpenPlan }) => {
+    const progress = weekProgress(plan, m);
+    const last = lastReviewed(progress);
+    if (!last) return null;
+    return (
+        <Card>
+            <HStack justify="space-between" gap={3} mb={3} wrap="wrap">
+                <VStack align="start" gap={0}>
+                    <Text fontSize="sm" fontWeight="semibold">Tu última sesión del plan</Text>
+                    <Text fontSize="xs" color="fg.muted">{dayName(progress.start, last.day)} · {describeSession(last.entry.session).title}</Text>
+                </VStack>
+                <Button size="xs" variant="ghost" onClick={onOpenPlan}><LuCalendarDays /> Ver el plan</Button>
+            </HStack>
+            <SessionReview review={last.entry.review} comment={commentFor(progress, last.day)} />
+        </Card>
+    );
+};
+
 const MetricStat = ({ label, value, unit, help, badge }) => (
     <Stat.Root borderWidth="1px" rounded="md" px={3} py={2} size="sm">
         <Stat.Label fontSize="xs">{label}</Stat.Label>
@@ -179,6 +203,63 @@ const MetricsGrid = ({ m }) => {
     );
 };
 
+const formatDay = (date) => date.toLocaleDateString("es", { day: "numeric", month: "short" });
+
+/** Where the max HR comes from, and what could make it better. */
+function maxHrHelp(m) {
+    const est = m.hrMaxEstimate;
+    if (m.hrMaxSource === "perfil") {
+        return est?.value > m.opts.hrMax
+            ? `De tu perfil, pero el ${formatDay(est.date)} llegaste a ${est.value} lpm: conviene actualizarla.`
+            : "De tu perfil.";
+    }
+    if (m.hrMaxSource === "dispositivo") {
+        return `Configurada en tu dispositivo.${est ? ` La más alta en tus salidas es ${est.value} lpm.` : ""}`;
+    }
+    if (!est) return "Sube salidas con sensor de FC para estimarla.";
+    const seen = `La más alta en tus salidas, del ${formatDay(est.date)}.`;
+    if (est.beatsDevice) return `${seen} Supera los ${m.deviceMaxHr} lpm de tu dispositivo.`;
+    return m.hrMaxReliable ? seen : `${seen} Con pocas salidas suele quedar por debajo de la real.`;
+}
+
+function ftpHelp(m) {
+    if (m.ftpSource === "perfil") return "De tu perfil.";
+    if (m.ftpSource === "dispositivo") return "Configurado en tu dispositivo.";
+    const e = m.ftpEstimate;
+    if (!e) return "Sube una salida de más de 20 min con altimetría o potenciómetro para estimarlo.";
+    const effort = `De tus mejores ${e.minutes} min en 90 días (${formatDay(e.date)}).`;
+    const how = e.measured ? "" : ` Sin potenciómetro: calculado con velocidad, pendiente y ${e.weightKnown ? "tu peso" : "un peso supuesto"} (${e.riderWeight} kg); el viento o ir a rueda lo alteran.`;
+    const limit = e.nearMax === false ? " No fue un esfuerzo a fondo: tu FTP real puede ser más alto." : "";
+    return effort + limit + how;
+}
+
+const EstimateBadge = () => <Badge size="sm" colorPalette="purple" variant="subtle">estimado</Badge>;
+
+/** Max HR and FTP in use, recalculated with every ride uploaded. */
+const FitnessGrid = ({ m }) => {
+    const hrEstimated = m.opts.hrMax && m.hrMaxSource !== "perfil" && m.hrMaxSource !== "dispositivo";
+    const ftpEstimated = m.ftpEstimate && m.ftpSource !== "perfil" && m.ftpSource !== "dispositivo";
+    const ftp = m.ftp ?? m.ftpEstimate?.value;
+    return (
+        <SimpleGrid columns={{ base: 1, sm: 2 }} gap={2}>
+            <MetricStat
+                label="FC máxima"
+                value={m.opts.hrMax ?? "–"}
+                unit={m.opts.hrMax ? "lpm" : undefined}
+                badge={hrEstimated && <EstimateBadge />}
+                help={maxHrHelp(m)}
+            />
+            <MetricStat
+                label="FTP"
+                value={ftp ? `${ftpEstimated ? "~" : ""}${ftp}` : "–"}
+                unit={ftp ? `W${ftpEstimated ? ` · ${m.ftpEstimate.wkg} W/kg` : ""}` : undefined}
+                badge={ftpEstimated && <EstimateBadge />}
+                help={ftpHelp(m)}
+            />
+        </SimpleGrid>
+    );
+};
+
 const REQUIREMENT_STATUS = {
     falta: { palette: "red", label: "Falta", Icon: LuCircleX },
     parcial: { palette: "orange", label: "Incompleto", Icon: LuCircleAlert },
@@ -197,6 +278,7 @@ const RequirementItem = ({ req, onEditProfile, showHrCta }) => {
                         <Badge size="sm" colorPalette={palette} variant="subtle">{label}</Badge>
                     </HStack>
                     <Text fontSize="xs" color="fg.muted">Tienes: {req.have}.</Text>
+                    {req.missing && <Text fontSize="sm" fontWeight="medium">{req.missing}</Text>}
                     <Text fontSize="sm">Sin esto no puedo concluir sobre {req.unlocks}.</Text>
                     <Text fontSize="sm"><Text as="span" fontWeight="medium">Cómo conseguirlo:</Text> {req.action}</Text>
                     <Box as="details" fontSize="xs" color="fg.muted">
@@ -359,6 +441,9 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
     const [planFallback, setPlanFallback] = useState(false);
     // Ollama reachability, checked when the coach opens: null while checking, else detectOllama's result
     const [ollamaStatus, setOllamaStatus] = useState(null);
+    // The model's comments on sessions of the plan, by session as evaluated: { status, comment?, message? }
+    const [comments, setComments] = useState({});
+    const commenting = Object.values(comments).some(c => c.status === "loading");
     const usedOllamaRef = useRef(null); // settings of the Ollama model this dialog loaded, to free it
 
     const chatBusy = chatStreaming != null;
@@ -410,7 +495,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         requestRef.current = null;
         preparedRoutesRef.current = routes;
         setTab("summary");
-        const request = buildCoachRequest(routes, { profile: currentProfile });
+        const request = buildCoachRequest(routes, { weights: loadPowerSettings(), profile: currentProfile });
         setRuleMetrics(request?.ruleMetrics ?? null);
         if (!request) {
             setErrorMsg("No hay datos de entrenamiento. Sube algunos archivos FIT primero.");
@@ -444,7 +529,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
             setPhase("analyzing");
 
             // Metrics are rule-based: show them right away, before the model answers
-            let request = buildCoachRequest(routes, { profile: currentProfile, weekPlan });
+            let request = buildCoachRequest(routes, { weights: loadPowerSettings(), profile: currentProfile, weekPlan });
             if (!request) {
                 setRuleMetrics(null);
                 setErrorMsg("No hay datos de entrenamiento. Sube algunos archivos FIT primero.");
@@ -462,7 +547,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                 setPhase("ready");
                 return;
             }
-            if (!ollama.available) request = buildCoachRequest(routes, { profile: currentProfile, weekPlan, compact: true });
+            if (!ollama.available) request = buildCoachRequest(routes, { weights: loadPowerSettings(), profile: currentProfile, weekPlan, compact: true });
             requestRef.current = request;
 
             const finish = (raw, text, issues = raw.plan ? checkPlan(raw.plan, request.metrics.plan).issues : []) => {
@@ -556,6 +641,39 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         else checkOllama(saved);
     };
 
+    /** Ask Ollama for a comment on one session. Not the in-app model: it's too small to interpret reliably. */
+    const askComment = async (key, progress, day) => {
+        const set = (state) => setComments(all => ({ ...all, [key]: state }));
+        set({ status: "loading" });
+        try {
+            const ollama = await detectOllama(ollamaSettings);
+            setOllamaStatus(ollama);
+            if (!ollama.available) {
+                set({ status: "error", message: `El comentario necesita Ollama: ${ollama.reason}.` });
+                return;
+            }
+            usedOllamaRef.current = ollamaSettings;
+            const { comment } = await commentSession(
+                buildSessionRequest(progress, day, ruleMetrics),
+                (messages, format) => streamOllamaChat(messages, { format, temperature: 0.2, settings: ollamaSettings }),
+            );
+            set(comment
+                ? { status: "done", comment }
+                : { status: "error", message: "La respuesta del modelo no pasó las comprobaciones, así que no la muestro. Vale la evaluación de arriba." });
+        }
+        catch (err) {
+            console.error(err);
+            set({ status: "error", message: `No se pudo generar el comentario: ${err.message || "error desconocido"}.` });
+        }
+    };
+
+    /** Props of the comment on a day's session. A changed evaluation or ride needs a new comment. */
+    const commentFor = (progress, day) => {
+        const { review, rides } = progress.days[day];
+        const key = [progress.start.getTime(), day, reviewText(review), ...rides.map(routeKey)].join("|");
+        return { state: comments[key], onAsk: () => askComment(key, progress, day), disabled: busy || commenting };
+    };
+
     const sendChat = async (text) => {
         const history = [...chat, { role: "user", content: text }];
         setChat(history);
@@ -571,6 +689,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
             planner: progress && !progress.ended && {
                 label: weekLabel(progress.start),
                 text: weekPlanText(progress.start, weekPlan.week, { hrMax: metrics.hrMaxReliable ? metrics.opts?.hrMax : null }, statusTexts(progress)),
+                reviews: reviewLines(progress),
             },
         }, history);
         let reply = "";
@@ -627,11 +746,11 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
     // keeps going after closing: the model is freed when it ends). Reopening reloads it
     // in a few seconds.
     useEffect(() => {
-        if (!open && !busy && usedOllamaRef.current) {
+        if (!open && !busy && !commenting && usedOllamaRef.current) {
             unloadOllamaModel(usedOllamaRef.current);
             usedOllamaRef.current = null;
         }
-    }, [open, busy]);
+    }, [open, busy, commenting]);
 
     // On open, show the rule-based metrics. An analysis (and its chat) is kept while
     // the routes stay the same; they're recomputed when routes were added, edited or deleted,
@@ -640,7 +759,11 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         const stale = phase === "idle" || preparedRoutesRef.current !== routes || (ruleMetrics && !isSameDay(ruleMetrics.now, new Date()));
         if (open && stale && !busy) prepare();
         // Ollama may have been opened (or closed) since the last check
-        else if (open && phase === "ready") checkOllama();
+        else if (open && phase === "ready") {
+            // The weight used to estimate FTP may have changed in a route's detail
+            setRuleMetrics(buildCoachRequest(routes, { weights: loadPowerSettings(), profile })?.ruleMetrics ?? null);
+            checkOllama();
+        }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [open]);
 
@@ -650,7 +773,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
         if (!open || phase !== "ready") return;
         const refresh = () => {
             if (document.visibilityState === "visible" && ruleMetrics && !isSameDay(ruleMetrics.now, new Date())) {
-                setRuleMetrics(buildCoachRequest(routes, { profile })?.ruleMetrics ?? null);
+                setRuleMetrics(buildCoachRequest(routes, { weights: loadPowerSettings(), profile })?.ruleMetrics ?? null);
             }
         };
         document.addEventListener("visibilitychange", refresh);
@@ -756,6 +879,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                     {view === "profile" ? (
                                         <CoachProfileForm
                                             profile={profile}
+                                            estimates={ruleMetrics && { maxHr: ruleMetrics.hrMaxEstimate?.value, ftp: ruleMetrics.ftpEstimate?.value }}
                                             onSave={handleSaveProfile}
                                             onCancel={() => setView("analysis")}
                                         />
@@ -771,6 +895,7 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                             metrics={ruleMetrics}
                                             profile={profile}
                                             coachText={phase === "done" && analyzedPlan?.start === weekPlan.start && sameWeek(analyzedPlan.week, weekPlan.week) ? coachWeekText(sections.plan, 1) : null}
+                                            commentFor={commentFor}
                                             onChange={changeWeekPlan}
                                             onEditProfile={() => setView("profile")}
                                         />
@@ -778,7 +903,9 @@ const AICoachDialog = ({ routes, open, onOpenChange }) => {
                                         // Rule-based metrics: instant, no model
                                         <VStack align="stretch" gap={4}>
                                             {metrics && <RecoveryCard recovery={metrics.recovery} today={metrics.today} last={metrics.last} />}
+                                            {weekPlan && ruleMetrics && <LastSessionCard plan={weekPlan} m={ruleMetrics} commentFor={commentFor} onOpenPlan={() => setTab("planner")} />}
                                             {metrics && <MetricsGrid m={metrics} />}
+                                            {metrics && <FitnessGrid m={metrics} />}
                                             {metrics && split && phase !== "error" && (
                                                 <HStack justify="space-between" gap={3} p={3} rounded="md" borderWidth="1px" borderColor="purple.muted" bg="purple.subtle" wrap="wrap">
                                                     <Text fontSize="sm">

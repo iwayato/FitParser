@@ -9,12 +9,29 @@ import {
 // computed metrics. The coach shows this list and the model is told not to draw
 // conclusions from anything still missing.
 //
-// Each requirement: { key, label, status, have, need, action, why, unlocks, cta? }
+// Each requirement: { key, label, status, have, need, action, why, unlocks, missing?, cta? }
 //   status: 'ok' | 'parcial' (usable with caveats) | 'falta' (not conclusive)
+//   missing: how far a share-based requirement is from its threshold, as a sentence
 //   why: the scientific reason the observation depends on this data
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const pct = (x) => `${Math.round(x * 100)}%`;
+
+/** "FC en 5 de 10 salidas de las últimas 4 semanas: 50%, necesitas 60%": the total is the rides made, not a target. */
+function shareText(data, count, total, period, needed) {
+    // Rounded down, so a share just below its threshold never reads as if it had reached it
+    const current = Math.floor((count * 100) / total);
+    const target = count / total < needed ? `, necesitas ${pct(needed)}` : '';
+    return `${data} en ${count} de ${plural(total, 'salida', 'salidas')} de ${period}: ${current}%${target}`;
+}
+
+/** Consecutive new rides with data until `count` of `total` reaches `share` (each one also adds to the total). */
+function ridesToReach(count, total, share) {
+    let n = 0;
+    while ((count + n) / (total + n) < share) n++;
+    return n;
+}
+const missingRides = (n, data) => `${n === 1 ? 'Te falta 1 salida' : `Te faltan unas ${n} salidas seguidas`} con ${data}`;
 
 function maxHrRequirement(m) {
     const base = {
@@ -28,7 +45,10 @@ function maxHrRequirement(m) {
     };
     const hrMax = m.opts.hrMax;
     if (!hrMax) return { ...base, status: 'falta', have: 'ninguna salida tiene FC' };
-    if (m.hrMaxSource !== 'máxima registrada') return { ...base, status: 'ok', have: `${hrMax} lpm (${m.hrMaxSource})` };
+    if (m.hrMaxSource === 'perfil' || m.hrMaxSource === 'dispositivo') return { ...base, status: 'ok', have: `${hrMax} lpm (${m.hrMaxSource})` };
+    if (m.hrMaxEstimate?.beatsDevice) {
+        return { ...base, status: 'ok', have: `${hrMax} lpm, registrada en una salida; supera los ${m.deviceMaxHr} de tu dispositivo` };
+    }
     if (m.hrRideCount >= MIN_RIDES_FOR_OBSERVED_MAX) {
         return { ...base, status: 'ok', have: `${hrMax} lpm, la más alta en ${m.hrRideCount} salidas` };
     }
@@ -39,6 +59,7 @@ function hrCoverageRequirement(m) {
     const total = m.last28.length;
     const withHr = m.zones?.coverage.withHr ?? m.last28.filter(r => r.summary.avgHeartRate > 0).length;
     const share = total ? withHr / total : 0;
+    const ok = total > 0 && share >= MIN_HR_COVERAGE;
     return {
         key: 'fcCobertura',
         label: 'FC en tus salidas',
@@ -46,26 +67,43 @@ function hrCoverageRequirement(m) {
         unlocks: 'cómo repartes la intensidad (suave, media, alta)',
         why: 'La distribución de intensidad (modelos polarizado o piramidal) se mide con el tiempo en cada zona. Si muchas salidas no tienen FC, el reparto solo refleja las que sí la tienen y queda sesgado.',
         action: 'Usa el sensor de FC en todas las salidas. Una banda de pecho es más precisa que el sensor óptico de muñeca, sobre todo en esfuerzos variables.',
-        status: !total ? 'falta' : share >= MIN_HR_COVERAGE ? 'ok' : withHr ? 'parcial' : 'falta',
-        have: total ? `${withHr} de ${total} salidas con FC` : 'sin salidas en las últimas 4 semanas',
+        status: ok ? 'ok' : withHr ? 'parcial' : 'falta',
+        have: total
+            ? shareText('FC', withHr, total, 'las últimas 4 semanas', MIN_HR_COVERAGE)
+            : 'sin salidas en las últimas 4 semanas',
+        missing: total && !ok ? `${missingRides(ridesToReach(withHr, total, MIN_HR_COVERAGE), 'FC')}.` : null,
     };
 }
 
 function loadRequirement(m) {
     const ok = m.loadMode === 'intensidad';
+    const total = m.recentCount;
+    const withSignal = m.recentWithSignal;
+    // Rides with HR or power that can't be read as intensity yet: HR without a
+    // reliable max or, when that isn't the problem, power without FTP
+    const unread = withSignal - Math.round(m.measuredShare * total);
+    const needsFtp = unread > 0 && (m.hrMaxReliable || !m.hrRideCount);
+    const reference = needsFtp ? 'tu FTP' : 'una FC máxima confiable';
+    let missing = null;
+    if (total && !ok) {
+        const rides = ridesToReach(withSignal, total, MIN_MEASURED_SHARE);
+        if (!rides) missing = `Ya tienes suficientes salidas con datos; te falta ${reference} para interpretarlas.`;
+        else missing = `${missingRides(rides, 'FC o potencia')}${unread ? `, además de ${reference}` : ''}.`;
+    }
     return {
         key: 'cargaIntensidad',
         label: 'Intensidad para la carga',
         need: `FC (con FC máxima confiable) o potencia en al menos el ${pct(MIN_MEASURED_SHARE)} de las salidas de las últimas 8 semanas`,
         unlocks: 'tu carga según el esfuerzo (hoy solo cuenta la duración)',
         why: 'Los modelos de carga (TRIMP de Edwards, que usa el coach, o TSS de Coggan) multiplican la duración por la intensidad. Sin intensidad en casi todas las salidas, una hora suave y una hora dura cuentan igual.',
-        action: m.hrMaxReliable
-            ? 'Registra FC o potencia en todas las salidas.'
+        action: needsFtp ? 'Agrega tu FTP en tu perfil y registra FC o potencia en todas las salidas.'
+            : m.hrMaxReliable ? 'Registra FC o potencia en todas las salidas.'
             : 'Primero completa tu FC máxima; después registra FC o potencia en todas las salidas.',
-        status: ok ? 'ok' : m.recentWithSignal ? 'parcial' : 'falta',
-        have: m.recentCount
-            ? `${m.recentWithSignal} de ${m.recentCount} salidas con FC o potencia${m.recentWithSignal && !m.hrMaxReliable && !m.ftp ? ', sin FC máxima confiable para interpretarlas' : ''}`
+        status: ok ? 'ok' : withSignal ? 'parcial' : 'falta',
+        have: total
+            ? shareText('FC o potencia', withSignal, total, 'las últimas 8 semanas', MIN_MEASURED_SHARE)
             : 'sin salidas en las últimas 8 semanas',
+        missing,
     };
 }
 
@@ -118,8 +156,10 @@ function ftpRequirement(m) {
         unlocks: 'tu intensidad y carga por potencia, más precisas que con FC',
         why: 'La potencia relativa al FTP mide el esfuerzo sin el retraso ni la deriva de la FC (Coggan). Sin FTP, los vatios no se pueden convertir en intensidad.',
         action: 'Haz una prueba de 20 min a fondo tras calentar (FTP ≈ 95% de la potencia media) y agrégala en tu perfil.',
-        status: 'falta',
-        have: `${plural(withPower, 'salida', 'salidas')} con potencia, sin FTP`,
+        status: m.ftpEstimate?.measured ? 'parcial' : 'falta',
+        have: m.ftpEstimate?.measured
+            ? `~${m.ftpEstimate.value} W, estimado con ${plural(m.ftpEstimate.rides, 'salida', 'salidas')} con potencia y sin un esfuerzo a fondo confirmado`
+            : `${plural(withPower, 'salida', 'salidas')} con potencia, sin FTP`,
     };
 }
 

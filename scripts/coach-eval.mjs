@@ -5,6 +5,7 @@
 //   npm run eval:coach -- --llm     also ask Ollama and check the answers
 //   npm run eval:coach -- --llm --only=sobrecarga --show-prompt
 //   npm run eval:coach -- --llm --no-example   without the worked (few-shot) example
+//   npm run eval:coach -- --llm --only=sesion --repeat=5   only the comments on planned sessions
 //
 // Exits with code 1 if any check fails.
 
@@ -12,11 +13,13 @@ import { createServer } from 'vite';
 import { SCENARIOS, NOW, DEFAULT_PROFILE, checkMetrics } from './coachScenarios.js';
 import { checkWeekPlan } from './weekPlanChecks.js';
 import { checkAnswerGuard } from './answerGuardChecks.js';
+import { checkSessionComment, measureSessionComment } from './sessionCommentChecks.js';
 
 const args = process.argv.slice(2);
 const useLLM = args.includes('--llm');
 const showPrompt = args.includes('--show-prompt');
 const noExample = args.includes('--no-example');
+const repeat = Number(args.find(a => a.startsWith('--repeat='))?.split('=')[1]) || 3;
 const only = args.find(a => a.startsWith('--only='))?.split('=')[1];
 
 // Load app modules through Vite so import.meta.env and bare imports resolve
@@ -56,11 +59,22 @@ try {
         console.log();
     }
 
+    const sessionMods = {
+        buildCoachRequest,
+        ...await server.ssrLoadModule('/src/utils/weekProgress.js'),
+        ...await server.ssrLoadModule('/src/utils/sessionCoach.js'),
+    };
+    if (useLLM && (!only || only === 'sesion')) {
+        const { none } = await measureSessionComment(sessionMods, (messages, format) => streamOllamaChat(messages, { format, temperature: 0.2 }), { repeat, verbose: showPrompt });
+        if (none) failed++;
+    }
+
     if (!only) {
         const analyzer = await server.ssrLoadModule('/src/utils/trainingAnalyzer.js');
         const checks = [
             ...checkWeekPlan(await server.ssrLoadModule('/src/utils/weekProgress.js'), buildCoachRequest).map(c => ({ ...c, name: `plan de 7 días: ${c.name}` })),
             ...checkAnswerGuard(analyzer),
+            ...await checkSessionComment(sessionMods),
         ];
         for (const { name, fails } of checks) {
             console.log(`━━ ${name}`);

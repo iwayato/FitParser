@@ -60,6 +60,8 @@ On macOS, recent Garmin devices such as the Edge 540 don't show up as a drive. C
 - **Coach analysis**: a local model explains your load, recovery and trend, and writes a 2-week plan. The app checks the plan against the computed targets and flags numbers that don't appear in your data
 - **Chat**: ask follow-up questions about the analysis
 - **7-day plan**: a checklist that stays put while you train. Rides you upload check off the session of their day, or the closest one if it was a rest day, and show how they compare with what was planned. If you skip a session or ride much harder than planned, it proposes changes for you to accept. You can rearrange it and export it to your calendar (`.ics`)
+- **Max heart rate and FTP**: estimated from your rides and updated with every upload. Without a power meter, FTP is a rough figure based on speed, grade and weight
+- **Session review**: when you upload the ride of a planned session, the coach tells you whether you met its goal (time and intensity), what you did well and what to improve. These are fixed rules; with Ollama you can also ask for a comment by the model, which must cite the data behind each point and is checked before it's shown
 - Optional profile: goal and date, weekly hours, training days, max heart rate and FTP
 - Uses [Ollama](https://ollama.com/) or, without it, a smaller model that runs inside the app. See [AI Coach setup](#ai-coach-setup)
 

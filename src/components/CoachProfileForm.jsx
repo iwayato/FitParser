@@ -9,8 +9,11 @@ const Field = ({ label, hint, children }) => (
     </VStack>
 );
 
-/** Athlete profile used by the AI coach: goal, availability and physiology. */
-const CoachProfileForm = ({ profile, onSave, onCancel }) => {
+/**
+ * Athlete profile used by the AI coach: goal, availability and physiology.
+ * estimates: { maxHr, ftp } calculated from the rides, used while the fields are empty
+ */
+const CoachProfileForm = ({ profile, estimates, onSave, onCancel }) => {
     const [draft, setDraft] = useState({
         ...profile,
         weeklyHours: profile.weeklyHours ?? "",
@@ -34,10 +37,10 @@ const CoachProfileForm = ({ profile, onSave, onCancel }) => {
                 <Field label="Horas disponibles por semana">
                     <Input size="sm" type="number" min={0.5} max={40} step={0.5} value={draft.weeklyHours} onChange={set("weeklyHours")} />
                 </Field>
-                <Field label="FC máxima (lpm)" hint="Si la dejas vacía se usa la más alta registrada, que suele ser menor que la real">
+                <Field label="FC máxima (lpm)" hint={`Solo si la mediste. Si la dejas vacía se usa la de tu dispositivo o la estimada con tus salidas${estimates?.maxHr ? ` (${estimates.maxHr} lpm)` : ""}`}>
                     <Input size="sm" type="number" min={120} max={230} value={draft.maxHeartRate} onChange={set("maxHeartRate")} />
                 </Field>
-                <Field label="FTP (W)" hint="Solo si entrenas con potenciómetro">
+                <Field label="FTP (W)" hint={`Solo si lo mediste. Si lo dejas vacío se estima con tus salidas${estimates?.ftp ? ` (~${estimates.ftp} W)` : ""}`}>
                     <Input size="sm" type="number" min={50} max={600} value={draft.ftp} onChange={set("ftp")} />
                 </Field>
             </SimpleGrid>

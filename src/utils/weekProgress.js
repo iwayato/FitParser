@@ -14,6 +14,7 @@ import { addDays, differenceInCalendarDays, format, startOfDay } from 'date-fns'
 import { asTomorrow, describeSplit, hasMeasuredIntensity, isHardSession, LONG_RIDE_MIN, minutesOf, r1, startOf } from './trainingMetrics';
 import { assignDays, dayName, fmtH, isDemanding, order, parseTrainingDays, weekdayOf, weekLabel } from './weekPlanner';
 import { routeKey } from './routeStorage';
+import { reviewSession, reviewText, workShare } from './sessionReview';
 
 const KEY = 'coachWeekPlan';
 /** Link of a ride that isn't any of the plan's sessions. */
@@ -117,6 +118,7 @@ export function createWeekPlan(m, profile = {}) {
 const MIN_DONE = 0.75;           // under this share of the planned time, the session is partial
 const MAX_DONE = 1.5;            // over it (and by MUCH_LONGER_MIN), it's a different session
 const MUCH_LONGER_MIN = 45;
+const MIN_WORK = 0.5;            // share of the intervals' time in Z4–Z5 that counts as having done them
 const MATCH_RATIO = [0.6, 1.75]; // ride / planned time for a ride of another day to count as the session
 
 /** true / false, or null when the ride has no data to tell. */
@@ -143,7 +145,8 @@ function matchCost(route, session, opts) {
 
 /**
  * How the rides done for a session compare with what was planned.
- * @returns {{ status: 'cumplida' | 'parcial' | 'distinta', notes: string[], harder: boolean, minutes: number }}
+ * @returns {{ status: 'cumplida' | 'parcial' | 'distinta', notes: string[], harder: boolean, minutes: number, review }}
+ *   review: goal met or not, what went well and what to improve (sessionReview.js)
  */
 export function evaluateSession(session, rides, opts) {
     const minutes = rides.reduce((sum, r) => sum + minutesOf(r), 0);
@@ -154,7 +157,8 @@ export function evaluateSession(session, rides, opts) {
     const levels = rides.map(r => rideIsHard(r, opts));
     const tooHard = session.kind === 'suave' ? levels.includes(true)
         : session.kind === 'larga' && rides.some(r => averagedHard(r, opts));
-    const tooEasy = session.kind === 'intensa' && levels.every(l => l === false);
+    // Intervals in low Z4 don't make a ride "hard", but they are what the plan asks for
+    const tooEasy = session.kind === 'intensa' && levels.every(l => l === false) && !(workShare(session, rides, opts) >= MIN_WORK);
 
     if (tooHard) notes.push('más intensa de lo previsto');
     if (tooEasy) notes.push('tocaban intervalos y fue suave');
@@ -165,6 +169,7 @@ export function evaluateSession(session, rides, opts) {
         notes,
         harder: tooHard || long,
         minutes,
+        review: reviewSession(session, rides, opts, { minutes, short, long, tooHard, tooEasy }),
     };
 }
 
@@ -173,7 +178,7 @@ export function evaluateSession(session, rides, opts) {
  * then by date, and then those of rest days with the closest session without a ride.
  * @returns {{ start, today, ended, days, extras, assigned, hardDays, hardRides, riddenHours, total, done }}
  *   today: index of today in the plan (may be out of 0–6)
- *   days: per day, null for rest, or { session, status, rides, notes, harder, minutes }
+ *   days: per day, null for rest, or { session, status, rides, notes, harder, minutes, review }
  *     (status also 'pendiente' or 'perdida')
  *   extras: [{ route, day }], rides that aren't any session
  *   assigned: routeKey → { id: session id | EXTRA, manual }
@@ -220,7 +225,7 @@ export function weekProgress(plan, m) {
         if (!session) return null;
         const own = bySession.get(session.id);
         if (own.length) return { session, rides: own, ...evaluateSession(session, own, m.opts) };
-        return { session, rides: own, status: d < today ? 'perdida' : 'pendiente', notes: [], harder: false, minutes: 0 };
+        return { session, rides: own, status: d < today ? 'perdida' : 'pendiente', notes: [], harder: false, minutes: 0, review: null };
     });
     const isLong = (r) => minutesOf(r) >= LONG_RIDE_MIN || sessions.some(s => s.kind === 'larga' && s.id === assigned[routeKey(r)].id);
 
@@ -250,6 +255,20 @@ export const statusTexts = (progress) => progress.days.map(d => {
     const detail = [d.notes.join(' y '), d.rides.length ? `hizo ${fmtH(d.minutes / 60)}` : ''].filter(Boolean).join(', ');
     return `${STATUS_LABEL[d.status]}${detail ? `: ${detail}` : ''}`;
 });
+
+/** The plan's session of the most recent ride that counts for one: { day, entry }, or null. */
+export function lastReviewed(progress) {
+    const newest = (entry) => Math.max(...entry.rides.map(startOf));
+    return progress.days
+        .map((entry, day) => ({ entry, day }))
+        .filter(({ entry }) => entry?.review)
+        .sort((a, b) => newest(b.entry) - newest(a.entry))[0] ?? null;
+}
+
+/** "Jueves 12/3, sesión de 1 h suave…: Cumpliste la meta (…)", one per session done: for the coach's texts. */
+export const reviewLine = (progress, { day, entry }) =>
+    `${dayName(progress.start, day)} ${format(addDays(progress.start, day), 'd/M')}, ${describeSplit([entry.session])}: ${reviewText(entry.review)}`;
+export const reviewLines = (progress) => progress.days.flatMap((entry, day) => (entry?.review ? [reviewLine(progress, { day, entry })] : []));
 
 // ---------------------------------------------------------------------------
 // The plan and the coach's rules: today's session and week 1
@@ -291,6 +310,7 @@ export function withWeekPlan(m, plan) {
     const split = plan.week.filter(Boolean).sort((a, b) => order(a) - order(b));
     if (progress.ended || !split.length) return m;
 
+    const reviewed = lastReviewed(progress);
     let today = m.today;
     const { day, entry, recovery } = nextDay(progress, m);
     const pending = entry?.status === 'pendiente';
@@ -327,6 +347,7 @@ export function withWeekPlan(m, plan) {
             lines: statusTexts(progress).flatMap((text, d) => (text
                 ? [`${dayName(progress.start, d)} ${format(addDays(progress.start, d), 'd/M')}: ${describeSplit([plan.week[d]])} → ${text}`]
                 : [])),
+            lastReview: reviewed && reviewLine(progress, reviewed),
             extraHours: r1(progress.extras.reduce((sum, x) => sum + minutesOf(x.route), 0) / 60),
         },
     };

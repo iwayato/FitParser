@@ -104,6 +104,39 @@ export function checkWeekPlan(mod, buildCoachRequest) {
         expect(st(half, { ...plan, links: { [key]: other.id } }).days[dayOf('larga')].rides.length === 1, 'el cambio manual a otra sesión no se respetó');
     });
 
+    // Plans written by hand, from Monday 2026-03-09 (NOW is its day 3), for the edge cases
+    const S = (id, kind, hours) => ({ id, kind, hours });
+    const custom = (week) => ({
+        start: '2026-03-09', week, suggested: week, links: {}, dismissed: [], profile: plan.profile,
+        hours: week.reduce((sum, s) => sum + (s?.hours ?? 0), 0),
+    });
+    const adjusted = (p, m) => adjustWeek(p, weekProgress(p, m), m, PROFILE);
+    // A ride of day `d` of those plans
+    const onDay = (d, minutes, hr, o) => ride(3 - d + 0.2, minutes, hr, o);
+
+    check('la evaluación dice si se cumplió la meta, qué salió bien y qué mejorar', (expect) => {
+        const p = custom([S('s', 'suave', 1), S('i', 'intensa', 1), null, S('l', 'larga', 2), null, null, null]);
+        const review = (r, d) => weekProgress(p, rules([...base, r], 0)).days[d].review;
+        const is = (name, r, verdict, levels) => {
+            expect(r.verdict === verdict, `${name}: "${r.headline}"`);
+            expect(r.goals.map(g => g.level).join() === levels, `${name}: metas ${r.goals.map(g => g.level).join()}`);
+            expect(r.good.length > 0, `${name}: sin nada bueno`);
+            expect((verdict === 'si') === !r.improve.length, `${name}: mejoras ${r.improve.join(' ')}`);
+        };
+        is('suave bien', review(onDay(0, 60, 0.64), 0), 'si', 'ok,ok');
+        is('suave en Z3', review(onDay(0, 60, 0.75), 0), 'parcial', 'ok,falta');
+        is('suave corta', review(onDay(0, 35, 0.64), 0), 'parcial', 'parcial,ok');
+        is('suave con intervalos', review(onDay(0, 60, 0.66, { intervals: INTERVALS }), 0), 'no', 'ok,falta');
+        is('suave sin FC', review(onDay(0, 60, 0.64, { noSensors: true }), 0), 'parcial', 'ok,sin datos');
+        is('intervalos bien', review(onDay(1, 60, 0.66, { intervals: INTERVALS }), 1), 'si', 'ok,ok');
+        // Low Z4 is what the plan prescribes: it isn't "easy"
+        is('intervalos al 83 %', review(onDay(1, 60, 0.66, { intervals: { ...INTERVALS, hrPct: 0.83 } }), 1), 'si', 'ok,ok');
+        is('intervalos hechos suaves', review(onDay(1, 60, 0.66), 1), 'no', 'ok,falta');
+        is('larga bien', review(onDay(3, 120, 0.65), 3), 'si', 'ok,ok');
+        const { facts, metrics } = request([...base, onDay(0, 60, 0.75)], 0, { weekPlan: p });
+        expect(facts.includes('EVALUACIÓN DE LA ÚLTIMA SESIÓN') && metrics.weekPlan.lastReview.includes('no la intensidad'), 'el análisis no conoce la evaluación');
+    });
+
     check('sin salida: avisa, y el ajuste recupera la sesión sin acumular', (expect) => {
         const long = dayOf('larga');
         const routes = base.concat(plan.week.flatMap((s, d) => (s && d < long ? [doneAs(d, s)] : [])));
@@ -131,16 +164,6 @@ export function checkWeekPlan(mod, buildCoachRequest) {
         expect(load(next.week) < load(plan.week), `quedan ${load(next.week)} h de ${load(plan.week)} h`);
         expect(sameWeek(next.week[0], plan.week[0]), 'cambió el día ya hecho');
     });
-
-    // Plans written by hand, from Monday 2026-03-09 (NOW is its day 3), for the edge cases
-    const S = (id, kind, hours) => ({ id, kind, hours });
-    const custom = (week) => ({
-        start: '2026-03-09', week, suggested: week, links: {}, dismissed: [], profile: plan.profile,
-        hours: week.reduce((sum, s) => sum + (s?.hours ?? 0), 0),
-    });
-    const adjusted = (p, m) => adjustWeek(p, weekProgress(p, m), m, PROFILE);
-    // A ride of day `d` of those plans
-    const onDay = (d, minutes, hr, o) => ride(3 - d + 0.2, minutes, hr, o);
 
     check('ajustar sin sesiones pendientes y con horas de más no falla', (expect) => {
         const p = custom([S('a', 'larga', 1.5), S('b', 'suave', 1), null, null, null, null, null]);

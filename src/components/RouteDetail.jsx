@@ -20,16 +20,7 @@ import {
     DEFAULT_BIKE_WEIGHT_KG,
     DEFAULT_RIDER_WEIGHT_KG,
 } from "../utils/powerEstimator";
-
-const POWER_SETTINGS_KEY = 'powerEstimateSettings';
-
-const loadPowerSettings = () => {
-    try {
-        return JSON.parse(localStorage.getItem(POWER_SETTINGS_KEY)) ?? {};
-    } catch {
-        return {};
-    }
-};
+import { loadPowerSettings, savePowerSettings } from "../utils/powerSettings";
 
 const METRICS = [
     { value: 'altitude', label: 'Elevation', unit: 'm', color: '#16a34a' },
@@ -104,7 +95,7 @@ const RouteDetail = ({ route }) => {
         const value = parseFloat(raw);
         const next = { ...powerSettings, [key]: value > 0 && value < 300 ? value : undefined };
         setPowerSettings(next);
-        localStorage.setItem(POWER_SETTINGS_KEY, JSON.stringify(next));
+        savePowerSettings(next);
     };
 
     // Only estimate when there's no real power meter data and the ride has elevation.

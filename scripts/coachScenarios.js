@@ -178,6 +178,36 @@ export const SCENARIOS = [
         profile: {},
     },
     {
+        id: 'fc-supera-dispositivo',
+        description: 'El dispositivo tiene configurada una FC máxima menor que la alcanzada en una salida, y un FTP de fábrica sin potenciómetro',
+        routes: [...regular(56, 6, 3, 100, 0.7), ride(3, 60, 0.7, { climb: 300, intervals: { reps: 1, minutes: 20, hrPct: 0.96 } })]
+            .map(r => ({ ...r, summary: { ...r.summary, deviceMaxHeartRate: 175, deviceFtp: 200 } })),
+        expect: { hrMaxAbove: 175, hrMaxSource: 'estimada con tus salidas', hrMaxReliable: true, notPending: ['fcMax'], ftp: null, ftpEstimated: true, factsExclude: ['FTP: 200 W'] },
+        profile: {},
+    },
+    {
+        id: 'fc-pico-falso',
+        description: 'Una lectura aislada de 220 lpm es ruido del sensor: no cambia la FC máxima',
+        routes: (() => {
+            const routes = regular(56, 1, 3, 90, 0.7);
+            routes[0].points[100].heartRate = 220;
+            routes[0].summary.maxHeartRate = 220;
+            return routes;
+        })(),
+        expect: { hrMaxBelow: 150 },
+        profile: {},
+    },
+    {
+        id: 'ftp-potenciometro',
+        description: 'Salidas con potenciómetro a 150 W y una con 20 min a 250 W cerca del umbral: FTP ≈ 95 % de 250',
+        routes: [...regular(56, 6, 3, 90, 0.7), ride(3, 60, 0.7, { intervals: { reps: 1, minutes: 20, hrPct: 0.92 } })].map((r, i, all) => {
+            const hard = i === all.length - 1;
+            const points = r.points.map((p, k) => ({ ...p, power: hard && k * 15 >= 900 && k * 15 < 2100 ? 250 : 150 }));
+            return { points, summary: { ...r.summary, avgPower: hard ? 183 : 150 } };
+        }),
+        expect: { ftp: 237 },
+    },
+    {
         id: 'umbral',
         description: 'Semana normal, pero casi todo al 84 % de la FC máx (entre umbrales): sí es "zona de umbral"',
         routes: [
@@ -247,6 +277,10 @@ export function checkMetrics(m, expect, facts = '', requirements = []) {
     }
     if (expect.lastDecouplingSource && m.last.decoupling?.source !== expect.lastDecouplingSource) fails.push(`fuente de la deriva: esperaba "${expect.lastDecouplingSource}", obtuvo "${m.last.decoupling?.source ?? 'sin calcular'}"`);
     if (expect.hrMax && m.opts.hrMax !== expect.hrMax) fails.push(`FC máxima: esperaba ${expect.hrMax}, obtuvo ${m.opts.hrMax}`);
+    if (expect.hrMaxAbove && !(m.opts.hrMax > expect.hrMaxAbove)) fails.push(`FC máxima: esperaba >${expect.hrMaxAbove}, obtuvo ${m.opts.hrMax}`);
+    if (expect.hrMaxBelow && !(m.opts.hrMax < expect.hrMaxBelow)) fails.push(`FC máxima: esperaba <${expect.hrMaxBelow}, obtuvo ${m.opts.hrMax}`);
+    if (expect.ftp !== undefined && (expect.ftp === null ? m.ftp !== null : Math.abs(m.ftp - expect.ftp) > 3)) fails.push(`FTP: esperaba ${expect.ftp}, obtuvo ${m.ftp}`);
+    if (expect.ftpEstimated && !(m.ftpEstimate?.value > 0)) fails.push('FTP estimado: esperaba un valor');
     if (expect.hrMaxSource && m.hrMaxSource !== expect.hrMaxSource) fails.push(`origen de la FC máxima: esperaba "${expect.hrMaxSource}", obtuvo "${m.hrMaxSource}"`);
     if (expect.lastDecouplingNull && m.last.decoupling) fails.push(`deriva de la última salida: esperaba sin calcular, obtuvo ${m.last.decoupling.pct}%`);
     if (expect.loadMode && m.loadMode !== expect.loadMode) fails.push(`cálculo de carga: esperaba "${expect.loadMode}", obtuvo "${m.loadMode}"`);

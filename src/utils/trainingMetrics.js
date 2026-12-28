@@ -1,6 +1,7 @@
 import { subWeeks, startOfWeek, addDays, format, differenceInCalendarDays } from 'date-fns';
 import { estimatePower, canEstimatePower, DEFAULT_BIKE_WEIGHT_KG, DEFAULT_RIDER_WEIGHT_KG } from './powerEstimator';
 import { sessionsFromTrainingDays } from './trainingDays';
+import { estimateFtp, estimateMaxHr } from './fitnessEstimator';
 
 // Pure training metrics. Everything the AI coach is told is computed here,
 // including rule-based decisions (load status, recovery), so the model only
@@ -505,24 +506,35 @@ export function planTargets({ loadStatus, lastWeekHours, baseHours, longestRecen
  * @param {Array} routes - Stored routes ({ summary, points })
  * @param {Object} profile - From coachProfile: { maxHeartRate, ftp, goal, goalDate, weeklyHours, trainingDays }
  * @param {Date} now
+ * @param {Object} weights - { riderWeight, bikeWeight } in kg, to estimate power
  */
-export function computeTrainingMetrics(routes, profile = {}, now = new Date()) {
+export function computeTrainingMetrics(routes, profile = {}, now = new Date(), weights = {}) {
     const sorted = (routes || [])
         .filter(r => r?.summary?.startTime)
         .sort((a, b) => startOf(b) - startOf(a));
     if (!sorted.length) return null;
 
     // Max HR: from the profile, else the one configured on the device (most recent
-    // file that has it), else the highest recorded. A recorded max from few rides
-    // is usually below the real one, which inflates every zone.
+    // file that has it) unless a ride went above it, else the highest recorded. A
+    // recorded max from few rides is usually below the real one, which inflates every zone.
     const hrRides = sorted.filter(r => r.summary.maxHeartRate > 0);
-    const observedMax = Math.max(0, ...hrRides.map(r => r.summary.maxHeartRate)) || null;
     const deviceMax = sorted.find(r => r.summary.deviceMaxHeartRate)?.summary.deviceMaxHeartRate ?? null;
+    const hrMaxEstimate = estimateMaxHr(sorted, deviceMax);
+    const useDeviceMax = deviceMax && !hrMaxEstimate?.beatsDevice;
     const deviceFtp = sorted.find(r => r.summary.deviceFtp)?.summary.deviceFtp ?? null;
-    const hrMax = profile.maxHeartRate || deviceMax || observedMax;
-    const hrMaxSource = profile.maxHeartRate ? 'perfil' : deviceMax ? 'dispositivo' : 'máxima registrada';
-    const hrMaxReliable = hrMaxSource !== 'máxima registrada' || hrRides.length >= MIN_RIDES_FOR_OBSERVED_MAX;
-    const ftp = profile.ftp || deviceFtp;
+    const hrMax = profile.maxHeartRate || (useDeviceMax ? deviceMax : hrMaxEstimate?.value) || null;
+    const hrMaxSource = profile.maxHeartRate ? 'perfil' : useDeviceMax ? 'dispositivo' : 'estimada con tus salidas';
+    const hrMaxReliable = hrMaxSource !== 'estimada con tus salidas' || Boolean(hrMaxEstimate?.beatsDevice) || hrRides.length >= MIN_RIDES_FOR_OBSERVED_MAX;
+
+    // FTP: from the profile, else the device's or the estimate. Devices come with a
+    // default FTP (200 W on Garmin), so theirs only counts with a power meter, and a
+    // reliable estimate above it wins. Without a power meter the estimate is only
+    // informative: no ride has watts to compare with it.
+    const ftpEstimate = estimateFtp(sorted, { hrMax: hrMaxReliable ? hrMax : null, weights, now });
+    const usableEstimate = ftpEstimate?.reliable ? ftpEstimate.value : null;
+    const meterFtp = sorted.some(r => r.summary.avgPower > 0) ? deviceFtp : null;
+    const ftp = profile.ftp || Math.max(meterFtp ?? 0, usableEstimate ?? 0) || null;
+    const ftpSource = !ftp ? null : profile.ftp ? 'perfil' : ftp === meterFtp ? 'dispositivo' : 'estimado con tus salidas';
     const baseOpts = { hrMax, hrMaxReliable, ftp };
 
     const ageDays = (r) => (now - startOf(r)) / DAY_MS;
@@ -712,13 +724,16 @@ export function computeTrainingMetrics(routes, profile = {}, now = new Date()) {
         opts,
         hrMaxSource,
         hrMaxReliable,
+        hrMaxEstimate,
+        deviceMaxHr: deviceMax,
         hrRideCount: hrRides.length,
         loadMode: durationOnly ? 'duración' : 'intensidad',
         measuredShare,
         recentCount: recent56.length,
         recentWithSignal: recent56.filter(r => r.summary.avgHeartRate > 0 || r.summary.avgPower > 0).length,
         ftp,
-        ftpSource: profile.ftp ? 'perfil' : deviceFtp ? 'dispositivo' : null,
+        ftpSource,
+        ftpEstimate,
         profile,
         goal,
         sessionCount: sorted.length,

@@ -106,6 +106,11 @@ export function buildFacts(m, { compact = false } = {}) {
     else if (m.hrMaxReliable) add(`FC máxima: ${m.opts.hrMax} lpm (${m.hrMaxSource})`);
     else add(`FC máxima: ${m.opts.hrMax} lpm (máxima registrada en solo ${plural(m.hrRideCount, 'salida', 'salidas')}: probablemente tu máxima real es más alta, así que los porcentajes de FC pueden verse más altos de lo real)`);
     if (m.ftp) add(`FTP: ${m.ftp} W (${m.ftpSource})`);
+    else if (m.ftpEstimate) {
+        const e = m.ftpEstimate;
+        const how = e.measured ? 'de pocas salidas con potenciómetro' : 'sin potenciómetro, calculado con velocidad, pendiente y peso';
+        add(`FTP estimado: ~${e.value} W (${e.wkg} W/kg), ${how}: es orientativo, no lo uses para dar objetivos en vatios`);
+    }
 
     add('\nÚLTIMA SESIÓN:');
     add(sessionLine(m.last.route, m));
@@ -180,6 +185,7 @@ export function buildFacts(m, { compact = false } = {}) {
         add(`\nAVANCE DE LA SEMANA 1 (ya está en curso, ${m.weekPlan.label}; en el plan copia igual la línea "Semana 1" completa, con las sesiones cumplidas incluidas):`);
         m.weekPlan.lines.forEach(l => add(`- ${l}`));
         if (m.weekPlan.extraHours) add(`- Salidas fuera del plan: ${m.weekPlan.extraHours} h`);
+        if (m.weekPlan.lastReview) add(`\nEVALUACIÓN DE LA ÚLTIMA SESIÓN DEL PLAN (ya decidida, no la contradigas): ${m.weekPlan.lastReview}`);
     }
 
     if (!m.shortHistory) {
@@ -264,12 +270,13 @@ const EXAMPLE_ANSWER = {
  * compact: shorter facts for small-context models (WebLLM); also drops the worked example by default.
  * example: include the worked example (few-shot).
  * json: ask for JSON output (pair with RESPONSE_SCHEMA); otherwise "**Label**: text" lines.
+ * weights: { riderWeight, bikeWeight } in kg, to estimate power and FTP.
  * weekPlan: the athlete's running 7-day plan, which takes the place of the computed week 1.
  * @returns {{ messages, facts, metrics, ruleMetrics, requirements }} or null when there's no data
  *   (ruleMetrics: the metrics without the plan applied)
  */
-export function buildCoachRequest(routes, { profile = {}, now = new Date(), weekPlan = null, compact = false, json = !compact, example = !compact } = {}) {
-    const ruleMetrics = computeTrainingMetrics(routes, profile, now);
+export function buildCoachRequest(routes, { profile = {}, now = new Date(), weights = {}, weekPlan = null, compact = false, json = !compact, example = !compact } = {}) {
+    const ruleMetrics = computeTrainingMetrics(routes, profile, now, weights);
     if (!ruleMetrics) return null;
     const metrics = withWeekPlan(ruleMetrics, weekPlan);
 
@@ -520,6 +527,9 @@ const CHAT_HISTORY_TURNS = 12;
  * then the conversation so far (history: [{ role: 'user' | 'assistant', content }]).
  */
 export function buildChatMessages({ facts, sections, rawText = '', notes = [], planner = null }, history) {
+    const reviews = planner?.reviews?.length
+        ? `\n\nEVALUACIÓN DE LAS SESIONES HECHAS DEL PLAN (ya decidida por las reglas; si pregunta cómo le fue, explica esto sin contradecirlo):\n${planner.reviews.map(r => `- ${r}`).join('\n')}`
+        : '';
     const analysis = Object.keys(sections || {}).length ? sectionsToMarkdown(sections) : rawText;
     // Warnings the app showed under the analysis, so the coach can clarify them if asked
     const warnings = notes.length ? `\n\nAVISOS QUE LA APP MOSTRÓ BAJO EL ANÁLISIS:\n${notes.map(n => `- ${n}`).join('\n')}` : '';
@@ -530,7 +540,7 @@ export function buildChatMessages({ facts, sections, rawText = '', notes = [], p
         : '';
     return [
         { role: 'system', content: CHAT_SYSTEM },
-        { role: 'user', content: `DATOS DEL DEPORTISTA\n${facts}${week}` },
+        { role: 'user', content: `DATOS DEL DEPORTISTA\n${facts}${week}${reviews}` },
         { role: 'assistant', content: `ANÁLISIS QUE YA TE DI\n${analysis || '(sin análisis)'}${warnings}` },
         ...history.slice(-CHAT_HISTORY_TURNS * 2),
     ];
@@ -584,6 +594,7 @@ export function applyTodayGuard(sections, metrics) {
 /** Starting questions shown before the first message. */
 export function suggestedQuestions(metrics, requirements = []) {
     const qs = ['¿Qué hago hoy exactamente?'];
+    if (metrics?.weekPlan?.lastReview) qs.push('¿Cómo me fue en mi última sesión del plan?');
     if (requirements.some(r => r.key === 'fcMax' && r.status !== 'ok')) qs.push('¿Cómo mido mi FC máxima de forma segura?');
     if (requirements.some(r => r.key === 'deriva' && r.status !== 'ok')) qs.push('¿Cómo hago la salida de prueba aeróbica?');
     qs.push('Explícame mi carga de entrenamiento');
